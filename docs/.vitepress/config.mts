@@ -253,7 +253,8 @@ export default defineConfig({
             { text: 'GraphRAG 与知识图谱', link: '/rag/graphrag' },
             { text: 'RAG 评估（RAGAS）', link: '/rag/rag-evaluation' },
             { text: '多模态 RAG（ColPali）', link: '/rag/multimodal-rag' },
-            { text: 'RAG vs 长上下文 vs 微调', link: '/rag/rag-vs-long-context' }
+            { text: 'RAG vs 长上下文 vs 微调', link: '/rag/rag-vs-long-context' },
+            { text: '长上下文验证与真实任务证据', link: '/rag/long-context-validation' }
           ]
         }
       ],
@@ -282,6 +283,7 @@ export default defineConfig({
             { text: 'Computer Use 与浏览器 Agent', link: '/agent/computer-use' },
             { text: '深度研究 Agent', link: '/agent/deep-research' },
             { text: 'Agent 评估与可靠性工程', link: '/agent/agent-evaluation' },
+            { text: 'Agent 重复试验（pass@k vs pass^k）', link: '/agent/repeated-trial-evaluation' },
             { text: 'Agent 持续进化与生命周期', link: '/agent/agent-continuous-evolution' }
           ]
         }
@@ -294,8 +296,10 @@ export default defineConfig({
             { text: '推理时算力扩展', link: '/inference/test-time-scaling' },
             { text: '推理框架对比（vLLM/SGLang）', link: '/inference/serving-frameworks' },
             { text: '推理性能压测与指标', link: '/inference/inference-benchmark' },
+            { text: '推理 SLO 账本与 Goodput', link: '/inference/slo-goodput' },
             { text: 'KV Cache 深度专题', link: '/inference/kv-cache' },
             { text: '投机解码详解', link: '/inference/speculative-decoding' },
+            { text: '投机采样分布无损证明', link: '/inference/speculative-sampling-proof' },
             { text: '量化实战深入', link: '/inference/quantization' },
             { text: '知识蒸馏与模型压缩', link: '/inference/model-compression' },
             { text: 'AI 编译器与图优化', link: '/inference/ai-compiler' },
@@ -369,7 +373,8 @@ export default defineConfig({
           text: '模型评估',
           items: [
             { text: '模型评估与幻觉治理', link: '/evaluation/evaluation' },
-            { text: '评测基准深入', link: '/evaluation/benchmarks' }
+            { text: '评测基准深入', link: '/evaluation/benchmarks' },
+            { text: '校准 LLM 裁判（一致性与偏差）', link: '/evaluation/judge-calibration' }
           ]
         }
       ],
@@ -418,7 +423,8 @@ export default defineConfig({
           items: [
             { text: 'FlashAttention 深入', link: '/advanced/flash-attention' },
             { text: '训练深入（优化器/混合精度）', link: '/advanced/training-internals' },
-            { text: '向量检索与 ANN 算法', link: '/advanced/vector-search' }
+            { text: '向量检索与 ANN 算法', link: '/advanced/vector-search' },
+            { text: '一手资料阅读地图', link: '/advanced/primary-source-reading' }
           ]
         },
         {
@@ -429,7 +435,8 @@ export default defineConfig({
           ]
         }
       ],
-      '/interview/': sidebarInterview()
+      '/interview/': sidebarInterview(),
+      '/paths/': sidebarPaths()
     },
 
     socialLinks: [{ icon: 'github', link: 'https://github.com/Meko1/llm-interview-guide' }],
@@ -520,7 +527,9 @@ function sidebarTraining() {
       items: [
         { text: '预训练目标与数据', link: '/pretraining/pretrain' },
         { text: '数据工程与合成数据', link: '/pretraining/data-engineering' },
+        { text: '数据污染审计与证据边界', link: '/pretraining/contamination-audit' },
         { text: '缩放定律与涌现能力', link: '/pretraining/scaling-law' },
+        { text: '训练预算与生命周期成本', link: '/pretraining/compute-budget' },
         { text: '分布式训练与显存优化', link: '/pretraining/distributed-training' },
         { text: 'AI 训练集群与网络通信', link: '/pretraining/ai-infra-networking' },
         { text: 'MoE 训练与专家并行', link: '/pretraining/moe-training' },
@@ -557,6 +566,7 @@ function sidebarInterview() {
         { text: '大模型学习路线', link: '/interview/learning-path' },
         { text: '大模型应用实战知识体系', link: '/interview/application-practice-roadmap' },
         { text: 'LLM Course 中文路线图', link: '/interview/llm-course-roadmap' },
+        { text: 'B 站学习路线（从视频到证据）', link: '/interview/bilibili-learning-resources' },
         { text: '学习资源汇总', link: '/interview/resources' }
       ]
     },
@@ -687,6 +697,26 @@ function sidebarInterview() {
         { text: 'LLMOps 生产运营高频问答', link: '/interview/llmops-production-qna' },
         { text: 'MaaS 平台生产化高频问答', link: '/interview/maas-production-qna' },
         { text: '微调与模型平台高频问答', link: '/interview/finetuning-platform-qna' }
+      ]
+    }
+  ]
+}
+
+function sidebarPaths() {
+  return [
+    {
+      text: '职业学习路径与导航',
+      items: [
+        { text: '找到你的学习路径', link: '/paths/' },
+        { text: '在校生与初次入门路线', link: '/paths/student' },
+        { text: 'AI 应用开发路线', link: '/paths/application' },
+        { text: '后端工程师转型路线', link: '/paths/backend' },
+        { text: '推理与 Infra 路线', link: '/paths/infra' },
+        { text: '算法与研究路线', link: '/paths/research' },
+        { text: '前沿阅读与贡献判断', link: '/paths/frontier' },
+        { text: '定位你的能力坐标', link: '/capability-map' },
+        { text: '知识地图（全站筛选）', link: '/catalog' },
+        { text: '阅读与分级说明', link: '/reading-guide' }
       ]
     }
   ]
