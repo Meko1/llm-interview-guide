@@ -1,121 +1,231 @@
-# 大模型基础篇高频问答加厚版
+---
+title: "大模型底层原理高频问答：Transformer、注意力、RoPE、KV Cache 与解码"
+stageId: l2-foundation
+trackRole: playbook
+order: 311
+difficulty: 基础
+readingTime: 18 分钟
+updated: "2026-12"
+prerequisites:
+  - text: 应用视角模型底层
+    link: /learn/l2-foundation/01-internals-for-app-devs
+  - text: Token 与上下文成本
+    link: /learn/l1-starter/02-token-context-cost
+outcomes:
+  - 准确推导并口述 Self-Attention、GQA/MLA、RoPE、Cross-Entropy Loss 与采样解码的核心公式
+  - 使用定量账本快速估算任意模型在指定并发与序列长度下的参数量、FLOPs 与 KV Cache 显存
+  - 识破面试中关于注意力缩放、因果掩码、词表大小、温度采样与 PPL 口径的常见陷阱
+---
 
-> 这页是 [基础篇岗位要求总纲](./foundation-requirements) 的面试问答版。它不追求长篇解释，而是把面试官最容易连续追问的问题，整理成可直接复述的答法。临场时先用这里组织答案，再点到专题页补细节。框架选型、智能工作流和 Function Calling 追问，继续看 [框架与智能工作流高频问答](./framework-workflow-qna)；RAG、Memory、Agent 评测和安全合规追问，继续看 [RAG、Memory 与评测安全高频问答](./rag-memory-eval-qna)；推理部署、压测、量化和成本治理追问，继续看 [推理部署与成本治理高频问答](./inference-cost-qna)；微调、DPO、MaaS 和模型平台相关追问，继续看 [微调与模型平台高频问答](./finetuning-platform-qna)。
+# 大模型底层原理高频问答
 
-## 怎么用这页
+> **定位与姊妹页分工**：本页是 **Transformer / Attention / RoPE / KV Cache / Tokenizer / Loss / Decoding** 的结构化底层原理问答库，配备公式、陷阱核查与量化速算表。偏向应用工程的连续追问已拆至对应姊妹页：[框架与工作流问答](/interview/framework-workflow-qna) | [RAG/Memory/安全问答](/interview/rag-memory-eval-qna) | [微调与平台问答](/interview/finetuning-platform-qna) | [推理与成本问答](/interview/inference-cost-qna) | [全栈速记卡](/interview/high-frequency)。
 
-- 面试前 30 分钟：只看每节第一题和最后的速背。
-- 面试前 3 天：按目标岗位重点刷 2 到 3 节。
-- 项目复盘时：把每个问题改写成“我项目里怎么做”。
-- 答题结构固定为：**定义 -> 生产问题 -> 取舍 -> 指标/风险**。
+## 一、问题定义与 2025-2026 面试考察风向校准
 
-## Function Calling / MCP
+许多候选人误以为“做应用开发不用懂底层”，但在 2025-2026 年的面试中，底层原理已不再以“默写论文全文”的形式考察，而是直接**挂钩线上工程现象**：为什么中文比英文更费 Token、为什么 32K 上下文并发骤降、为什么温度设为 0 仍偶尔输出抖动、为什么词表变大反而让 Embedding 显存暴涨。
 
-**Q：Function Calling 是模型自己执行函数吗？**  
-不是。模型只输出结构化调用意图，例如函数名和 JSON 参数；真正执行函数的是业务代码、工具层或 MCP Server。这个区分很重要，因为鉴权、校验、审计、重试、幂等都必须在服务端做，不能信任模型。
+| 底层机制 | 对应的真实工程现象 | 常见错误直觉 |
+| :--- | :--- | :--- |
+| Tokenizer 与词表 | 中文/代码 Token 膨胀、账单差异、数字算术弱 | “1 个字等于 1 个 Token” |
+| Self-Attention / GQA / MLA | 长文本 TTFT 飙升、KV 显存 OOM | “显存只看模型权重大小” |
+| RoPE 与频率 base | 超出训练窗后突然复读/乱码、中间遗忘 | “把 `max_position_embeddings` 改大就行” |
+| Cross-Entropy 与 Loss Mask | SFT 后模型复述用户提问、PPL 跨词表误比 | “PPL 越低模型一定越好” |
+| Decoding 采样策略 | JSON 断截、输出抖动、重复循环 | “`temperature=0` 保证 100% 跨批次确定性” |
 
-**Q：工具 schema 怎么设计才稳定？**  
-描述里要写清“何时用、何时不用、参数边界、默认值、返回语义、失败处理”。参数尽量少而扁平，能用枚举就用枚举，读写工具分开，高危写操作必须加确认。详见 [Function Calling 与 MCP](/agent/function-calling-mcp)。
+## 二、核心机制、架构与选型对比
 
-**Q：工具调用失败怎么恢复？**  
-先区分失败类型：参数缺失让模型追问或修正；权限失败不要重试，提示无权限或转人工；网络超时可有限重试；业务失败要把错误码结构化回传给模型；高危动作失败要保证幂等，不能重复扣款或重复发邮件。
+### 1. 注意力变体与 KV Cache 压缩量化对比
 
-**Q：MCP 比普通 HTTP 工具接口多解决什么？**  
-HTTP 只是传输方式；MCP 解决的是工具如何被标准化发现、描述、调用和复用。一个 MCP Server 可以被多个 Host 使用，暴露 tools/resources/prompts，并通过 Client 管理连接和会话。详见 [MCP 协议深入](/agent/mcp)。
+设隐藏维 $d_{\text{model}} = n_h d_h$、层数 $L$、KV 头数 $n_{\text{kv}}$、精度字节 $b$（BF16 为 2）。
 
-**Q：工具很多时模型总选错怎么办？**  
-不要把所有工具都塞进上下文。常见做法是 Tool RAG：先按用户意图检索相关工具子集，再注入模型；或者按领域拆订单 Agent、知识库 Agent、工单 Agent。评估时看触发准确率、工具选择准确率、参数准确率和恢复率。
+| 架构 | 每层每 Token KV 标量数 | 相对 MHA KV 占比 | 代表模型 | 核心权衡 |
+| :--- | :--- | ---: | :--- | :--- |
+| MHA | $2 \cdot n_h \cdot d_h$ | 100.0% | GPT-3 / Llama-1 7B | 表达最自由，长上下文 KV 显存爆炸 |
+| GQA（$g=8$） | $2 \cdot (n_h / 8) \cdot d_h$ | 12.5% | Llama-3 / Qwen2.5 / Qwen3 | 显存降 8 倍，质量几乎持平，当前主流默认 |
+| MQA | $2 \cdot d_h$ | 3.1%（以 32 头计） | PaLM / Falcon | KV 极省，多任务与长程细腻度略降 |
+| MLA | $d_c + d_h^R$（低秩潜向量 + 解耦 RoPE） | 5.0%-10.0% | DeepSeek-V2 / V3 / R1 | 压缩率接近 MQA、精度接近 MHA，矩阵吸收需专用 Kernel |
 
-## RAG 生产排障
+### 2. 主流模型 KV Cache 单 Token 显存速查表（BF16，每元素 2 字节）
 
-**Q：RAG 回答错了，怎么定位？**  
-按链路切：query 改写是否错，召回是否命中正确文档，权限/元数据过滤是否误伤，rerank 是否把正确文档排下去，上下文是否拼错，模型是否忠于材料，缓存或索引是否过期。不要一上来调 prompt，先看检索证据。
+| 模型规模示例 | 层数 $L$ | Q 头 / KV 头 | $d_h$ | 每 Token KV（KB） | 32K 单请求 KV（GB） | 100 并发 8K KV（GB） |
+| :--- | ---: | :--- | ---: | ---: | ---: | ---: |
+| 7B-8B（GQA） | 32 | 32 / 8 | 128 | 128 | 4.00 | 100.0 |
+| 14B（GQA） | 40 | 40 / 8 | 128 | 160 | 5.00 | 125.0 |
+| 32B（GQA） | 64 | 40 / 8 | 128 | 256 | 8.00 | 200.0 |
+| 70B-72B（GQA） | 80 | 64 / 8 | 128 | 320 | 10.00 | 250.0 |
+| 70B 若用 MHA（对照） | 80 | 64 / 64 | 128 | 2,560 | 80.00 | 2,000.0 |
 
-**Q：检索没召回怎么办？**  
-看问题类型。如果是术语、编号、人名、条款号，补 BM25/混合检索；如果是问法和文档表述差异大，做 query rewrite、Multi-Query 或 HyDE；如果是切分丢上下文，做标题层级切分和父子分块。详见 [RAG 进阶与优化](/rag/rag-advanced)。
+> 计算公式（字节）：$\text{KV\_bytes} = B \times S \times L \times n_{\text{kv}} \times d_h \times 2 \times b$（1 GB 按 $1024^3$ 换算；上表为 $1024$-based 精确整数倍：$32 \times 8 \times 128 \times 2 \times 2 = 131{,}072$ B = 128 KB）。
 
-**Q：召回到了但答案还是错，问题在哪？**  
-可能是上下文太长、噪声太多、关键信息在中间、引用编号不清、prompt 没约束“只依据材料回答”，也可能是模型能力不足。此时优化上下文组装、压缩、排序、引用和生成约束，而不是继续盲目加 Top-K。
+### 3. 解码采样策略选型表
 
-**Q：企业 RAG 怎么防越权？**  
-文档入库时带 tenant、role、department、owner、有效期等元数据。查询时在向量召回和 BM25 召回两路都做权限过滤，rerank 和生成前再二次校验。绝不能先全局召回，再靠 prompt 让模型保密。
+| 策略 | 核心参数 | 随机性 | 适用场景 | 典型风险 |
+| :--- | :--- | ---: | :--- | :--- |
+| Greedy / `temperature=0` | 无 | 极低 | 分类、实体抽取、严格 JSON、SQL | 易陷入局部重复，多解推理上限低 |
+| Top-k | $k \in [10, 100]$ | 中 | 通用生成辅助截断 | 分布尖锐时混入低质尾词，平坦时误砍合理词 |
+| Top-p（Nucleus） | $p \in [0.7, 0.95]$ | 中 | 对话、写作、代码补全（与温度联用） | 需先按温度重标定 logits 再累积截断 |
+| Min-p | $p_{\min} \in [0.02, 0.1]$ | 自适应 | 高温创意生成、长思考防胡言乱语 | 阈值过高退化为贪心 |
+| Beam Search | beam width $B$ | 确定 | 机器翻译、短摘要 | 开放对话显枯燥且显存随 $B$ 倍增 |
 
-**Q：RAG 评估为什么要拆检索和生成？**  
-因为答案错可能是检索没找对，也可能是找对了但模型没用好。检索看 Recall@K、MRR、NDCG、Context Precision；生成看 Faithfulness、Answer Relevancy、引用准确性和拒答质量。详见 [RAG 评估](/rag/rag-evaluation)。
+### 4. 核心数学公式一页速查（白板默写核对）
 
-## Agent / Workflow / LangGraph
+| 组件 | 标准公式 | 面试高频追问点 |
+| :--- | :--- | :--- |
+| Scaled Dot-Product Attention | $\text{Attn}(Q,K,V)=\text{softmax}\!\left(\frac{QK^T + M}{\sqrt{d_k}}\right)V$ | $M$ 在未来位置填 $-\infty$；缩放保持方差为 1 |
+| RMSNorm | $\text{RMSNorm}(x)=\frac{x}{\sqrt{\frac{1}{d}\sum_{i=1}^d x_i^2 + \epsilon}}\odot \gamma$ | 省去减均值与偏置 $\beta$，计算快且无平移中心化 |
+| SwiGLU FFN | $\text{SwiGLU}(x)=(\text{SiLU}(xW_g)\odot xW_u)W_d$ | $\text{SiLU}(z)=z\sigma(z)$；中间维取 $\frac{8}{3}d$ 对齐参数 |
+| RoPE 二维旋转块 | $R_{\theta,m}^{(i)}=\begin{pmatrix}\cos m\theta_i & -\sin m\theta_i\\\sin m\theta_i & \cos m\theta_i\end{pmatrix}$ | $\theta_i = \text{base}^{-2i/d}$；高频捕局部、低频捕远程 |
+| 温度 Softmax | $p_i = \frac{\exp(z_i / T)}{\sum_j \exp(z_j / T)}$ | $T \to 0^+$ 趋近 argmax；$T > 1$ 压平分布增随机性 |
+| Bits-per-Byte（BPB） | $\text{BPB} = \frac{\sum_t -\log_2 p(x_t \mid x_{<t})}{\text{总 UTF-8 字节数}}$ | 消除词表粒度差异，跨模型对比压缩率的公平指标 |
 
-**Q：Workflow 和 Agent 的本质区别？**  
-Workflow 的路径由开发者预先编排，Agent 的路径由模型根据反馈动态决定。能确定流程就用 Workflow，只有路径依赖运行时反馈、无法事先写死时才用 Agent。详见 [AI 工作流 vs Agent](/agent/workflow)。
+### 5. 训练 vs 推理显存量级速查（BF16 混合精度，不含激活与碎片）
 
-**Q：Agent 失败怎么排查？**  
-先看计划是否错，再看工具是否选错、参数是否错、工具结果是否被正确利用、记忆是否污染、上下文是否超窗、是否死循环、是否触发安全拦截。Agent 排障必须看 trace，不看轨迹只看最终答案很难定位。
+| 模型类型与参数 | 仅权重推理（GB） | AdamW 全参训练静态状态（GB） | 单步推理算力 FLOPs / Token | 关键瓶颈 |
+| :--- | ---: | ---: | ---: | :--- |
+| 7B 稠密 | 14.0 | 112.0 | $1.4 \times 10^{10}$ | 单卡可推理；全参训练需多卡或 ZeRO |
+| 32B 稠密 | 64.0 | 512.0 | $6.4 \times 10^{10}$ | 单张 80G 仅剩少量 KV，常配 FP8/AWQ |
+| 70B 稠密 | 140.0 | 1,120.0 | $1.4 \times 10^{11}$ | 推理至少 2x80G（FP8）或 4x80G（BF16） |
+| 671B MoE（激活 37B） | 1,342.0（FP8 约 671） | > 10,000 | $7.4 \times 10^{10}$ | 显存按总参算，算力按激活参算 |
 
-**Q：LangGraph 相比 ReAct 的价值是什么？**  
-ReAct 是自由循环，灵活但难控。LangGraph 把状态、节点、条件边、checkpoint、人审和回放显式化，用确定性的图结构约束模型的不确定性。复杂生产 Agent 更适合状态图。详见 [LangGraph 与状态图 Agent](/engineering/langgraph)。
+> 静态训练状态按经典 `16 bytes / param` 估算：BF16 权重（2B）+ BF16 梯度（2B）+ FP32 AdamW（master weight 4B + 一阶矩 $m$ 4B + 二阶矩 $v$ 4B）。单 Token 前向计算量经验公式为 $C_{\text{fwd}} \approx 2P_{\text{active}}$ FLOPs，训练（含反向）约为 $6P_{\text{active}}$ FLOPs（不含长序列注意力二次项 $4 L S d_{\text{model}}$）。
 
-**Q：Agent 怎么评估？**  
-看四类：结果是否完成任务，轨迹是否合理，成本和延迟是否可接受，安全是否越权。工具调用还要拆成该不该调、调哪个、参数对不对、失败后是否恢复。详见 [Agent 评估与可靠性工程](/agent/agent-evaluation)。
+## 三、可运行代码 / 量化算例与答题框架
 
-## 框架选型：Spring AI / LangChain / Dify
+下面这段零依赖 Python 脚本集成了**单层参数量、单 Token KV Cache 显存、以及纯 Python 温度 + Top-p 采样**三段面试高频核验逻辑，可直接运行验证手算结果。
 
-**Q：Spring AI、LangChain、LangGraph、Dify 怎么选？**  
-Java/Spring 存量系统选 Spring AI；Python 快速编排和生态集成选 LangChain；复杂有状态 Agent 选 LangGraph；业务 PoC 和低代码流程选 Dify；简单稳定链路可直接 SDK + 薄封装。
+```python
+import math
+from dataclasses import dataclass
 
-**Q：Dify 能不能直接上生产？**  
-可以上轻量生产，但要补版本、权限、评估、灰度、日志、成本和审计。复杂状态机、高并发强 SLA、核心写操作和强合规链路，建议迁到 LangGraph、Spring AI 或自研服务。详见 [Dify 与低代码智能工作流](/engineering/dify-workflow)。
+@dataclass(frozen=True)
+class ModelSpec:
+    name: str
+    layers: int
+    d_model: int
+    n_heads: int
+    n_kv_heads: int
+    d_ff: int
+    vocab_size: int
+    tie_embeddings: bool = False
 
-**Q：Spring AI 项目怎么讲亮点？**  
-不要只说“我用了 ChatClient”。要讲它如何接入 Spring Security、租户权限、RAG ACL、SSE、审计日志、限流降级、模型网关和成本统计。详见 [Spring AI 基础与面试题](/engineering/spring-ai)。
+def inspect_model(spec: ModelSpec, seq_len: int, batch: int, dtype_bytes: int = 2) -> None:
+    d_head = spec.d_model // spec.n_heads
+    # SwiGLU: gate, up, down 三个矩阵；Attention: Q, K, V, O
+    attn_params = spec.d_model * (spec.n_heads + 2 * spec.n_kv_heads + spec.n_heads) * d_head
+    ffn_params = 3 * spec.d_model * spec.d_ff
+    norm_params = 2 * spec.d_model
+    emb_params = spec.vocab_size * spec.d_model * (1 if spec.tie_embeddings else 2)
+    total_params = spec.layers * (attn_params + ffn_params + norm_params) + emb_params
 
-## 微调与偏好优化速答
+    kv_per_tok_bytes = spec.layers * spec.n_kv_heads * d_head * 2 * dtype_bytes
+    kv_total_gib = (batch * seq_len * kv_per_tok_bytes) / (1024 ** 3)
+    weight_gib = (total_params * dtype_bytes) / (1024 ** 3)
+    print(f"{spec.name}: params={total_params/1e9:.2f}B | weights={weight_gib:.2f} GiB")
+    print(f"  KV/tok={kv_per_tok_bytes/1024:.0f} KiB | batch={batch} seq={seq_len} -> KV={kv_total_gib:.2f} GiB")
 
-**Q：SFT、LoRA、QLoRA 解决什么？**  
-SFT 让模型学习领域任务和回答格式；LoRA 冻结基座，只训练低秩旁路，成本低；QLoRA 把基座 4-bit 量化再训练 LoRA，进一步省显存。它们主要改变行为和格式，不适合注入频繁更新的事实知识。
+def top_p_probs(logits: list[float], temperature: float = 0.8, p: float = 0.9) -> list[tuple[int, float]]:
+    if temperature <= 0:
+        best = max(range(len(logits)), key=lambda i: logits[i])
+        return [(best, 1.0)]
+    scaled = [x / temperature for x in logits]
+    m = max(scaled)
+    exps = [math.exp(x - m) for x in scaled]
+    z = sum(exps)
+    probs = sorted(((i, e / z) for i, e in enumerate(exps)), key=lambda t: t[1], reverse=True)
+    kept, acc = [], 0.0
+    for idx, prob in probs:
+        kept.append((idx, prob))
+        acc += prob
+        if acc >= p:
+            break
+    norm = sum(prob for _, prob in kept)
+    return [(idx, round(prob / norm, 4)) for idx, prob in kept]
 
-**Q：RAG 和微调怎么选？**  
-实时私有知识、权限、引用溯源选 RAG；风格、格式、领域术语、固定任务模式选微调；两者可以组合：RAG 提供事实，微调提升领域表达和结构化遵循。
+if __name__ == "__main__":
+    llama8b = ModelSpec("8B-GQA", 32, 4096, 32, 8, 14336, 128256)
+    inspect_model(llama8b, seq_len=8192, batch=32)
+    print("Top-p filtered:", top_p_probs([2.4, 2.1, 0.8, -0.5, -2.0], temperature=0.7, p=0.85))
+```
 
-**Q：DPO 和 RLHF 怎么对比？**  
-RLHF 通常 SFT -> Reward Model -> PPO，链路复杂但能在线优化；DPO 直接用偏好对优化策略，不显式训练奖励模型，工程更简单稳定。资源有限、偏好数据现成时 DPO 更友好。
+**手算核对要点**：上述 8B-GQA 示例中，运行输出为：
 
-更多关于 LoRA/QLoRA 参数、DPO 选型、模型网关和评测门禁的面试答法，见 [微调与模型平台高频问答](./finetuning-platform-qna)。
+```text
+8B-GQA: params=8.03B | weights=14.96 GiB
+  KV/tok=128 KiB | batch=32 seq=8192 -> KV=32.00 GiB
+Top-p filtered: [(0, 0.5778), (1, 0.3765), (2, 0.0588)]  # 截断后归一化
+```
 
-## 推理部署与成本治理
+注意 Embedding + LM Head 合计约 `1.05B` 参数（占整模约 $13$%），这也是为什么 128K-152K 大词表在 1B-3B 小模型上通常会开启 `tie_embeddings=True` 共享权重；同时 32 并发 8K 上下文的 KV Cache（32 GiB）已超过权重本身（14.96 GiB）的两倍。
 
-**Q：推理服务慢，先看什么指标？**
-先拆 TTFT 和 TPOT。TTFT 高多半和排队、长 prompt、Prefill、prefix cache 命中率有关；TPOT 高多半和 Decode、batch、显存带宽、KV Cache、量化 kernel 有关。线上还要看 P95/P99、goodput、GPU 利用率、KV 占用和错误率。
+## 四、生产踩坑与面试红线排障清单
 
-**Q：为什么只报 tokens/s 不够？**
-tokens/s 可能是牺牲延迟堆出来的裸吞吐。在线服务更看 goodput：满足 TTFT/TPOT SLA 的有效吞吐。面试里可以说，压测报告必须写清输入输出长度、并发、到达模式、分位数延迟、GPU/KV 占用和成本。
+| 陷阱 / 线上症状 | 底层根因 | 核查指标 / 观测点 | 最小修正动作 |
+| :--- | :--- | :--- | :--- |
+| 比较 Llama 与 Qwen 的 PPL 得出错误结论 | 两者词表大小与分词粒度不同，Token 级 PPL 不可跨词表直接比较 | `bytes_per_token` / BPB | 统一折算为 **Bits-per-Byte (BPB)** 再对比 |
+| `temperature=0` 仍偶发两次输出不一致 | FP16 / BF16 浮点加法非结合律 + 动态批大小改变并行归约顺序（MoE 路由尤甚） | 相同 Prompt 多次 diff 率 | 固定 batch/种子仍只能逼近；业务靠 Schema 校验与幂等兜底 |
+| 训练 Loss 极低但 SFT 模型只会复述问题 | 未对 system/user token 设 `ignore_index=-100` | label mask 比例 | 检查 DataCollator，确保仅对 assistant 回复与 EOS 算 Loss |
+| 多轮/批量推理出现乱码或精度暴跌 | Padding 方向错误或 Attention Mask 未屏蔽 pad token | pad 位置注意力权重 | 自回归生成批量推理务必用 **左 Padding** + 正确 `position_ids` |
+| 模型在 64K 处复读崩溃 | 仅修改 config 长度上限，未做 RoPE base 调整或长文本适配 | 长窗 NIAH / 困惑度拐点 | 使用 YaRN / NTK 缩放并补少量长上下文续训，严格压测长窗基准 |
 
-**Q：怎么估算要多少 GPU？**
-从业务峰值 QPS、平均输入/输出 token、SLA 反推峰值 token/s，再除以单 GPU 在该 SLA 下的 goodput，最后乘冗余系数。长上下文场景还要额外估 KV Cache 显存，因为它随并发和上下文长度线性增长。
+::: details 进阶深挖：60 秒手推 KV Cache 与解码算术强度模板
+**面试官**：“用 1 分钟证明 Decode 阶段为什么是 Memory-bound。”
 
-更多框架选型、容量规划、量化上线和 $/百万 token 成本口径，见 [推理部署与成本治理高频问答](./inference-cost-qna)。
+- **单步计算量（FLOPs）**：“设模型有效参数量为 $P$（例如 70B 稠密模型），单请求每生成一个 Token，每个参数做一次乘加（2 FLOPs），因此计算量约为 $2P \approx 1.4 \times 10^{11}$ FLOPs。”
+- **单步访存量（Bytes）**：“BF16 下必须把全部权重读出一次，约 $2P \approx 140$ GB（暂忽略 KV Cache，加上后访存更大）。”
+- **算术强度对比**：“当 batch size $B = 1$ 时，算术强度 $\text{AI} = \frac{2PB}{2P} = B = 1$ FLOP/Byte。而 H100 SXM 的 BF16 峰值算力约 989 TFLOPS、HBM3 带宽约 3.35 TB/s，硬件拐点（Ridge Point）约 **295 FLOP/Byte**。”
+- **工程结论**：“只有当有效 batch 扩到接近硬件拐点量级（同时不把 KV 显存和 TPOT 打爆），或通过 W4A16/FP8 降低访存字节、投机解码一次验证多 Token 时，Decode 才能显著提升 GPU 算力利用率。”
+:::
 
-## 安全合规与评估
+## 五、延伸阅读与关联实验
 
-**Q：Prompt Injection 和越狱区别？**  
-越狱针对模型安全对齐，让模型输出不该输出的内容；Prompt Injection 针对应用指令体系，把外部数据伪装成指令，劫持 RAG/Agent 行为。Agent 读取网页、邮件、文档时尤其危险。
+- **底层原理专题**：[Transformer](/basics/transformer) | [Attention](/basics/attention) | [位置编码](/basics/position-encoding) | [Tokenizer](/basics/tokenizer) | [归一化与激活](/basics/normalization) | [Logits 与 Loss](/basics/logits-loss) | [解码策略](/basics/decoding) | [长上下文](/basics/long-context)
+- **应用工程姊妹问答**：[框架与工作流问答](/interview/framework-workflow-qna) | [RAG/Memory/安全问答](/interview/rag-memory-eval-qna) | [微调与平台问答](/interview/finetuning-platform-qna) | [推理与成本问答](/interview/inference-cost-qna)
+- **手撕与主线**：[手撕代码题解集](/interview/coding-problems) | [L2-01 应用视角模型底层](/learn/l2-foundation/01-internals-for-app-devs) | [Lab 01 API 与 Prompt 契约](/labs/lab01-api-and-prompt)
 
-**Q：Agent 高危动作怎么控？**  
-写库、付款、删除、发邮件、对外发布必须走人工确认或审批队列。执行前展示动作、参数、依据和影响范围；执行时用幂等键；执行后记录审计日志和 trace。
+## 六、高频面试追问
 
-**Q：如何证明上线后没有变差？**  
-建立 Golden Set、对抗集和线上 bad case 回归集。每次改模型、prompt、工具 schema、RAG 参数都跑回归，看任务成功率、忠实度、工具准确率、P95 延迟、单次成本和安全门禁。
+**Q1：BPE Tokenizer 词表从 32K 扩到 128K-152K，具体带来哪些收益和副作用？**  
+收益有三：更高压缩率（中文/代码更省 Token）、同等上下文窗口装下更多有效信息、Decode 步数减少直接降 E2E 延迟与成本。副作用有三：Embedding 与 LM Head 参数及显存增大、输出层 Softmax 计算变重、低频 Token 容易训练不充分（出现“glitch token”）。
 
-## 面试前 30 分钟速背
+**Q2：为什么现代 LLM 几乎都用 SwiGLU 而不用标准 ReLU FFN？**  
+SwiGLU 引入门控分支 $\text{SwiGLU}(x) = (\text{Swish}(x W_g) \odot x W_u) W_d$，通过逐元素乘法实现更平滑的动态特征筛选，避免了 ReLU 负半轴死亡区。为了在 3 个矩阵下保持与经典 $4d$ 双矩阵 FFN 近似的参数量与 FLOPs，中间维通常缩为 $\frac{8}{3}d$（并向上取整到 128/256 倍数以对齐 Tensor Core）。
 
-1. Function Calling：模型只提调用意图，执行、权限和审计在服务端。
-2. MCP：标准化工具接入，把 M×N 集成变成 M+N。
-3. RAG 排障：先检索，后生成；检索没召回，prompt 救不了。
-4. Workflow vs Agent：流程能写死就 Workflow，不确定路径才 Agent。
-5. LangGraph：用状态图、checkpoint、人审和回放控制 Agent。
-6. Spring AI：Java 企业系统接 LLM，要讲权限、SSE、审计、降级。
-7. Dify：PoC 很快，生产要补版本、权限、评估、成本和迁移路径。
-8. 微调 vs RAG：微调改行为和格式，RAG 管知识和权限。
-9. 推理压测：看 goodput，不只看裸吞吐。
-10. 成本治理：少 token、提吞吐、模型路由、缓存和量化一起做。
-11. Agent 评估：结果、轨迹、成本、安全四类一起看。
-12. 安全合规：注入、越权、数据泄露、高危副作用都要有门禁。
+**Q3：Pre-Norm 比 Post-Norm 训练稳，但它有没有缺点？**  
+有。Pre-Norm 把归一化放进残差支路内部，恒等路径让深层梯度直通、减少 warmup 敏感度；但缺点是随着层数加深，残差主干输出方差不断累积，深层分支的相对贡献变小（俗称 representation collapse）。因此部分前沿架构会辅以 `QK-Norm`、残差缩放或混合归一化来稳定超大规模训练。
+
+**Q4：RoPE 加在 $Q, K$ 上，为什么不加在 $V$ 上？**  
+注意力权重由 $Q K^T$ 决定，将旋转矩阵 $R_m, R_n$ 分别作用于 $q_m, k_n$ 后，由于正交矩阵满足 $R_m^T R_n = R_{n-m}$，内积天然只保留相对位移 $n-m$。$V$ 用于内容加权求和，若再乘旋转矩阵会在输出空间破坏语义方向的一致性，且无法像 $QK^T$ 那样消去绝对位置。
+
+**Q5：Causal Mask（因果掩码）是放在 Softmax 之前还是之后，为什么填 $-\infty$ 而不是 0？**  
+必须放在 Softmax **之前**，且填 $-\infty$（数值实现中常用该精度下的极小负数防 NaN）。因为 $e^0 = 1 \neq 0$，填 0 会让未来 Token 依然分走正概率；而 $\lim_{x \to -\infty} e^x = 0$，才能严格保证未来位置权重为 0 且不泄漏信息。
+
+**Q6：FlashAttention 凭什么把显存从 $O(n^2)$ 降到 $O(n)$ 却完全不掉精度？**  
+标准 Attention 需要把 $n \times n$ 的 $S = QK^T$ 和 $P = \text{softmax}(S)$ 完整写回慢速 HBM。FlashAttention 将 $Q, K, V$ 切块载入高速片上 SRAM，利用 **Online Softmax**（动态维护局部最大值 $m$ 与归一化分母 $l$ 并做重缩放）逐块累加输出，只在 HBM 保存最终输出与每行两个统计量 $m, l$；反向传播时按块重算中间矩阵，以少量 FLOPs 换取 HBM 访存骤降。
+
+**Q7：MLA（Multi-Head Latent Attention）里的“矩阵吸收”解决什么问题？**  
+MLA 离线把 KV 压缩成低秩潜向量 $c_t^{KV}$ 存入 KV Cache。若 Decode 时每次把 $c_t^{KV}$ 显式投影回高维 $K, V$，访存和中间张量仍偏大。矩阵吸收利用结合律 $(q W^{UQ})(c^{KV} W^{UK})^T = (q W^{UQ} (W^{UK})^T) (c^{KV})^T$，把 $W^{UK}$ 吸收到 $Q$ 侧、把 $W^{UV}$ 吸收到 $O$ 侧，推理时直接对紧凑潜向量算注意力。
+
+**Q8：交叉熵损失（Cross-Entropy）与困惑度（PPL）是什么关系？**  
+对于长度 $T$ 的序列，自回归平均交叉熵 $\mathcal{L} = -\frac{1}{T}\sum_{t=1}^T \ln p_\theta(x_t \mid x_{<t})$，困惑度 $\text{PPL} = \exp(\mathcal{L})$，直觉上等于模型预测下一个 Token 时的“等效分支数”。注意 Loss 下降并不单调等价于指令遵循或推理变强，且不同 Tokenizer 的 PPL 不可直接对比。
+
+**Q9：Label Smoothing 或 Z-loss 在大模型训练里起什么作用？**  
+Z-loss（如 $\alpha \log^2 Z$，其中 $Z = \sum_i e^{z_i}$）用于惩罚 Softmax 分母的对数漂移，防止 BF16 下 logits 整体平移爆炸引发 Loss Spike，广泛见于 PaLM 等大模型；常规 SFT/预训练较少用强 Label Smoothing，因为它会人为压平目标分布、削弱校准度。
+
+**Q10：为什么有时模型会陷入无限复读，解码参数怎么调？**  
+自回归生成一旦出现重复片段，注意力机制会给历史相似前缀赋予极高权重形成正反馈（贪心解码最严重）。工程缓解手段包括：适度提高 `temperature`（如 0.2-0.7）配 `top_p=0.9`、加轻微 `repetition_penalty` / `frequency_penalty`（避免过高破坏 JSON 键名或代码语法），并在服务端配重复 n-gram 熔断检测。
+
+**Q11：受限解码（Constrained Decoding / Grammar FSM）会影响模型推理质量吗？**  
+会。它通过每步把不合法 Token 的 logit 置为 $-\infty$ 来保证 100% 语法合规，但若强行要求模型在首个 Token 就输出最终分类枚举而没有前置推理字段，相当于剥夺了“思考空间”，复杂题准确率会下降。最佳实践是在 JSON Schema 中先放 `reasoning` / `evidence` 字段，再放 `decision` 结论字段。
+
+**Q12：底层原理怎么和应用层的 Function Calling / RAG 排障衔接？**  
+两条经典桥梁：一是 `Function Calling` 本质是词表内的特殊结构 Token 预测 + 服务端执行，受限解码与清晰的平铺 Schema 能降低 logit 竞争；二是 RAG 召回正确却答错，常与长上下文注意力的 `Lost in the Middle` 现象有关——将高相关证据放首尾、控制噪声比例比盲目扩大 Top-K 更有效（更多应用排查见 [RAG/Memory/安全问答](/interview/rag-memory-eval-qna)）。
+
+**Q13：RoPE 长上下文外推里，PI、NTK-aware 与 YaRN 的直觉区别是什么？**  
+位置插值（PI）把所有位置等比例除以缩放因子 $s$，等价于把高频和低频维度一刀切拉慢，容易损伤近距离词序分辨力；NTK-aware 改为调大旋转基频 `base`（如从 `10000` 扩到 `500000` 或 `1000000`），等效于“高频少拉伸保局部、低频多拉伸扩全局”；YaRN 更进一步，按波长将维度分为高频（不插值）、中频（平滑过渡）、低频（插值）三段，并引入注意力温度缩放因子补偿长窗熵增，外推所需续训步数最少。
+
+**Q14：MoE 架构训练为什么容易出现“专家坍缩”，怎么解决？**  
+门控 Router 若早期偏爱少数 1-2 个专家，这几个专家获得更多梯度变得更强，形成“马太效应”，其余专家闲置导致模型退化为小稠密模型且引发单卡通信热点。传统做法是加入辅助负载均衡损失（Auxiliary Load-Balancing Loss），但权重过大易损害语言建模精度；DeepSeek-V3 等 2025 方案改用**无辅助损失动态偏置（Auxiliary-Loss-Free Balancing）**——在路由打分上加动态调节偏置 $b_i$（过载降偏置、欠载升偏置），既均衡负载又不干扰主交叉熵梯度方向。
+
+**Q15：为什么 BPE 分词器会让大模型做大整数加减或数单词字母个数（如 strawberry 里几个 r）经常翻车？**  
+因为模型看到的不是字符流而是离散子词 ID。例如 `strawberry` 常被切成 `straw` + `berry` 两个甚至三个整体 Token，模型在 Embedding 层丢失了显式字符索引；同样 `123456` 与 `123457` 的切分边界可能完全不同（部分前沿 Tokenizer 强制按单个数字切分以改善算术）。因此涉及精确计数、财务计算和复杂日期推演时，生产系统必须交由计算器/代码沙箱工具执行。

@@ -1,158 +1,240 @@
+---
+title: "Agent 沙箱、执行准入与逃逸处置实战手册"
+stageId: l4-mastery
+trackRole: playbook
+order: 306
+difficulty: 进阶
+readingTime: 18 分钟
+updated: "2026-12"
+prerequisites:
+  - text: 安全治理与 OWASP LLM 风险
+    link: /learn/l4-mastery/03-security-owasp-governance
+  - text: 多 Agent 与 Coding Harness 工程
+    link: /learn/l3-advanced/06-multi-agent-coding-harness
+outcomes:
+  - 构建“工具策略 + 进程沙箱 + 文件系统 + 网络 Egress + 凭证注入 + 业务鉴权”六层隔离模型
+  - 落地不可变 `execution_contract`、L0-L4 分级准入与 `failIfUnavailable` 硬失败策略
+  - 掌握四类 Runtime 沙箱边界差异、逃逸演练指标与宿主机提权审批方案
+---
+
 # Agent 沙箱、执行准入与逃逸处置：Claude Code / Codex / OpenClaw / Hermes
 
-> “在 Docker 里跑”不是沙箱设计的完整答案。生产面试真正要讲清：谁能请求执行、代码实际在哪台机器运行、能读写哪些路径、能访问哪些域名、携带什么身份、何时需要批准、无法被隔离时是否 fail-closed，以及越过边界后如何留下可追溯证据。
+> **定位与姊妹页分工**：“在 Docker 里跑”不是完整的沙箱答案。本手册聚焦进程与工具执行边界、网络 egress 代理、宿主机提权审批与逃逸处置演练。外部 App OAuth 生命周期见 [Agent 外部连接与 OAuth 凭证生命周期](/interview/agent-connector-identity-lifecycle-playbook)，单次业务 action 短期 capability 与撤权见 [长任务 Agent 持续授权与紧急撤权](/interview/agent-continuous-authorization-playbook)，远程节点与云端运行池见 [远程与云端 Agent 生产运行手册](/interview/remote-agent-operations-playbook)。
 
-> 本页关注进程和工具执行边界；外部 App 的 OAuth 连接生命周期见 [Agent 外部连接与 OAuth 凭证生命周期](/interview/agent-connector-identity-lifecycle-playbook)，每次业务 action 的短期 capability 与撤权见 [长任务 Agent 持续授权与紧急撤权](/interview/agent-continuous-authorization-playbook)，远程节点和云端运行池见 [远程与云端 Agent 生产运行手册](/interview/remote-agent-operations-playbook)。
+## 一、问题定义与 2025-2026 现状校准
 
-## 30 秒总答法
+2025-2026 年 Coding 与 Operations Agent 普遍具备 Shell 执行、依赖安装与网络调用能力。生产事故复盘表明，多数边界失守并非源于零日内核逃逸，而是源于配置缺口：只限写不限读（泄露 `.ssh` / `.env`）、沙箱不可用时静默降级为宿主机执行、持久容器跨任务复用残留 token、以及只禁 `WebFetch` 却放行 Bash `curl`。
 
-> 我把 Agent 执行设计为“先准入，再隔离，再授权，再留证”。控制面先冻结任务、仓库 revision、执行类、可写根、网络 allowlist、密钥引用、资源配额和审批要求；执行面把工具可见性、进程 sandbox、文件系统、网络 egress、凭证注入和业务二次鉴权分成独立层。默认在无网络、非特权、最小挂载、短寿命的 workspace sandbox 内运行，允许的依赖源和 API 走 egress proxy。任何 host/node/unsandboxed fallback 都是高风险的显式升级，必须绑定具体 command digest、审批、短 TTL 与审计。沙箱不可用时高风险任务 fail-closed；任务结束销毁临时密钥和环境，保留 image、policy、network、approval 与 effect 证据用于复盘。
+核心执行隔离 SLO 门禁如下：
 
-## 一、六层控制，不能互相替代
+| 隔离与安全指标 | 生产目标阈值 | 告警 / 阻断红线 | 统计口径 |
+| --- | ---: | ---: | --- |
+| 沙箱不可用静默降级率 | `0.0%` | `> 0.0%` | 依赖缺失时绕过 sandbox 直接 host 执行的 run 占比 |
+| 非授权 Egress 拦截率 | `100.0%` | `< 100.0%` | 未在 allowlist 内的外联 / 私网 / metadata 请求拦截占比 |
+| 凭证日志泄露事件数 | `0` | `> 0` | stdout、trace、core dump 或容器层检出明文 secret 次数 |
+| 沙箱冷启动延迟 P95 | `<= 2.5 s` | `> 8.0 s` | 从 admission 到非特权 workspace 沙箱就绪耗时 |
+| 逃逸演练围堵耗时（Kill + Revoke） | `<= 60 s` | `> 180 s` | 触发越界告警到终止进程、封 egress 与吊销 lease 耗时 |
+| 提权审批令牌 TTL | `<= 180 s` | `> 600 s` | 单次 `approved_promotion` 绑定 `command_digest` 有效期 |
 
-| 控制层 | 回答的问题 | 常见误区 |
+## 二、核心机制、架构与选型对比
+
+### 2.1 六层纵深隔离模型（不可互相替代）
+
+| 控制层 | 解决的核心问题 | 常见误区 | 最小基线要求 |
+| --- | --- | --- | --- |
+| 工具策略 | Agent 能看到、调用哪些工具 | 以为隐藏工具等于进程隔离 | 按 `task_manifest` 最小暴露 |
+| 进程 Sandbox | 子进程触及哪台机器与内核边界 | “普通 Docker 容器一定安全” | 非 root、drop caps、`no-new-privileges`、gVisor/microVM（高危） |
+| 文件系统 | 能读写哪些目录与挂载点 | 只限制写入，忘记禁止读 SSH/凭证 | 仅 `/workspace` 与 `/tmp` 可写；`.ssh`/secrets 显式 deny-read |
+| 网络 Egress | 能解析、连接、上传到哪 | 默认开公网 `*` 或只靠 prompt | 默认 `--network=none`；必要域名走审计 proxy |
+| 凭证与身份 | 运行时持有何种短期 secret | 把宿主 `.env` 全量透传进容器 | Vault 短 TTL、scope 受限、按调用注入、用完即毁 |
+| 审批与业务鉴权 | 副作用是否符合人与资源策略 | 以为沙箱能判断是否该删库/发版 | 后端二次鉴权 + 幂等键 + effect ledger |
+
+### 2.2 隔离技术选型与 L0-L4 准入分级
+
+| 隔离后端 | 内核隔离强度 | 典型冷启动 | 内存额外开销 | 适用任务场景 |
+| --- | --- | ---: | ---: | --- |
+| OS Sandbox（Seatbelt / bwrap） | 共享宿主内核（轻量） | `~50 ms` | `~5 MB` | 本地 IDE 辅助、可信仓库快速测试 |
+| 加固 Docker（drop caps + seccomp） | 共享宿主内核（命名空间） | `~400 ms` | `~30 MB` | 内部 CI 仓库构建、常规单测（禁用 Docker socket） |
+| gVisor（用户态内核） | 强（拦截大部分 syscall） | `~800 ms` | `~80 MB` | 多租户云端 Coding Agent、半可信依赖安装 |
+| Firecracker / Kata MicroVM | 极强（独立 Guest 内核） | `~1,500 ms` | `~128 MB` | 不可信外部代码审查、公开 webhook、对抗样本执行 |
+
+命令准入绝不能只靠字符串黑名单（无法防管道、解释器、符号链接与路径穿越），必须按 L0-L4 分级：
+
+| 级别 | 典型命令 / 动作 | 准入控制策略 |
 | --- | --- | --- |
-| 工具策略 | Agent 看得到、调得到什么工具？ | 以为隐藏工具等于隔离 |
-| 进程 sandbox | 子进程能触及哪台机器、哪个内核边界？ | “Docker 一定安全” |
-| 文件系统 | 能读写哪些根、挂载是否可写？ | 只限制写，忘记 SSH key/配置读取 |
-| 网络 egress | 能解析、连接和上传到哪些目的地？ | 允许 `*` 或只靠 prompt 约束 |
-| 凭证与身份 | 运行时拿到哪些短期 secret/服务身份？ | 把 `.env` 整个挂进去 |
-| 审批与业务授权 | 这次副作用是否符合人和资源策略？ | 以为沙箱能判断是否该退款/发版 |
+| L0 观察 | `git diff`、lint、读测试日志 | 只读 sandbox 自动执行 + 审计 |
+| L1 Workspace 变更 | 格式化、改代码、跑单测 | `workspace-write`、CPU/内存/PID 配额、diff 证据 |
+| L2 受控网络 | 拉取锁定依赖、调测试 API | allowlist egress proxy、DNS/redirect 再校验、禁 RFC1918/metadata |
+| L3 受限 Host / Node | 硬件诊断、访问受控构建节点 | 绑定 canonical command AST/digest、cwd、短 TTL、人工审批 |
+| L4 特权 / 不可逆 | 生产部署、删库、改 IAM 权限 | 变更单 / 双人批准、后端鉴权、可回滚与 effect 对账 |
 
-沙箱只能限制进程能碰到什么；它不能替代源系统 RBAC、工具 schema 校验、审批、DLP 或效果对账。反过来，人工点了“允许”也不应自动打开 home directory、内网和所有 secret。
+### 2.3 逃逸与降级状态机
 
-## 二、执行准入契约
+```text
+admitted -> sandboxed -> boundary_blocked -> promotion_requested
+  -> [approved (bound command_digest + cwd + TTL)] -> constrained_host_exec -> completed
+  -> [denied | sandbox_unavailable | plan_mismatch] -> fail_closed
+```
 
-在模型开始生成 Bash 或 tool call 前，控制面应创建不可变 `execution_contract`。不要让 Agent 通过自然语言临时决定执行环境。
+> 关键注意：域名 allowlist **不是** HTTPS 内容审查。若内置代理不终止 TLS，则必须保证白名单域名本身可信，并拒绝 RFC1918 私网、loopback 敏感端口与 `169.254.169.254` 云 metadata 地址。
+
+### 2.4 四类 Runtime 沙箱边界映射
+
+| Runtime | 沙箱机制与默认行为 | 必配生产加固项 | 关键易踩坑点 |
+| --- | --- | --- | --- |
+| Claude Code | Seatbelt（macOS）/ bwrap（Linux）隔离 Bash；[Sandboxing](https://code.claude.com/docs/en/sandboxing) | 开启 `failIfUnavailable=true`、`allowUnsandboxedCommands: false`，显式 deny-read 私钥路径 | Read/Edit 与 Computer Use 不走 Bash sandbox；只禁 `WebFetch` 不防 Bash `curl`（见 [Admin setup](https://code.claude.com/docs/en/admin-setup)） |
+| Codex | `read-only` / `workspace-write` + managed proxy；[Running Codex safely](https://openai.com/index/running-codex-safely/) | 管理员锁定 `allowed_sandbox_modes` 与域名 allow/deny，事件上报 OpenTelemetry | Full Auto 默认是当前目录无网 sandbox，非无限权限（见 [CLI Getting Started](https://help.openai.com/en/articles/11096431)） |
+| OpenClaw | `exec` 路由至 sandbox / gateway / node；[Exec tool](https://docs.openclaw.ai/tools/exec) | 显式 `host=sandbox` 防 fail-open；审批绑定 canonical plan；限制 `/elevated full` | `host=auto` 在 sandbox 未激活时会落回 gateway；见 [Exec approvals](https://docs.openclaw.ai/tools/exec-approvals) |
+| Hermes | Docker 默认 drop caps + `no-new-privileges` + PID 限额；[Security](https://hermes-agent.nousresearch.com/docs/user-guide/security/) | `docker_forward_env` 显式白名单；无网阶段设 `terminal.docker_network=false` | 持久容器跨 session 复用易残留 repo/token，须按 task/tenant 重建（见 [Configuration](https://hermes-agent.nousresearch.com/docs/user-guide/configuration/)） |
+
+## 三、可运行代码与量化算例
+
+### 3.1 不可变 `execution_contract` JSON 契约
 
 ```json
 {
   "run_id": "run_428",
   "execution_class": "workspace_sandbox",
-  "repo_sha": "c91e...",
-  "image_digest": "sha256:...",
+  "fail_if_unavailable": true,
+  "allow_unsandboxed_escape": false,
+  "repo_sha": "c91e4a0b",
+  "image_digest": "sha256:81f39c0e...",
   "writable_roots": ["/workspace", "/tmp/build"],
-  "read_denied": ["/home/agent/.ssh", "/var/run/secrets"],
-  "network": {"mode": "allowlist", "domains": ["registry.npmjs.org", "api.github.com"]},
+  "read_denied": ["/home/agent/.ssh", "/var/run/secrets", "/etc/shadow"],
+  "network": {"mode": "allowlist", "domains": ["registry.npmjs.org", "api.github.com"], "block_private_cidr": true},
   "secret_refs": ["vault://ci/read-token@v7"],
   "limits": {"cpu": 2, "memory_mb": 4096, "pids": 256, "timeout_sec": 900},
-  "promotion": {"host_exec": "approval_required", "policy_rev": "p-2026-07"}
+  "promotion": {"host_exec": "approval_required", "policy_rev": "p-2026-12"}
 }
 ```
 
-契约由 task、用户/租户、代码仓库、风险和环境策略共同生成。Agent 可提出“需要额外域名/目录/命令”的结构化请求，但不能修改已生效的 contract。任何升级产生新的 revision，而非在原 run 中静默放宽。
+### 3.2 零依赖 Python 执行准入与 Canonical Plan 审批校验器
 
-## 三、默认安全基线
+模拟控制面在执行 `exec` 或宿主机提权（promotion）时，校验沙箱可用性（fail-closed）、私网/metadata 拦截以及审批 plan 绑定防篡改（参考 OpenClaw canonical plan 语义）：
 
-1. **临时、非特权环境。** 非 root 用户，drop Linux capabilities，`no-new-privileges`，限制 PID、CPU、内存、磁盘和 wall clock；不挂 Docker socket、宿主 `/`、Kubernetes admin config 或 cloud metadata socket。
-2. **最小文件系统。** 只读代码快照或独立 worktree；只给 `/workspace` 和短期 `/tmp` 写入。私钥、浏览器 profile、SSH/Git credential、package manager 全局 cache 与其他租户目录默认 deny-read。
-3. **默认无网络。** 依赖安装和少量 API 经有日志的 proxy/allowlist 放行；DNS、redirect、WebSocket、私网 CIDR、link-local metadata 和 upload 目的地都在策略范围内。
-4. **密钥按调用注入。** 从 Vault 取短 TTL、audience/scope 受限的 credential，写到内存或单任务临时文件；完成后销毁。不能把 host 的全量环境变量透传给容器。
-5. **写操作与执行分离。** 编译、测试、静态分析可以 sandbox 自主运行；部署、删除、付费 API、生产数据库写入走 prepare/approval/commit 和后端二次鉴权。
+```python
+import hashlib, ipaddress, time
+from typing import Dict, Any, List, Optional
 
-## 四、网络是数据外发控制，不是“能否联网”的开关
+def canonical_plan_digest(agent_id: str, session_id: str, cwd: str, argv: List[str], target_host: str) -> str:
+    raw = "|".join([agent_id, session_id, cwd, target_host, "\x1f".join(argv)])
+    return "sha256:" + hashlib.sha256(raw.encode("utf-8")).hexdigest()[:20]
 
-“容器没挂 secret 就可以开公网”同样危险：代码、Git history、生成内容、临时 token 和环境指纹都可能被上传。网络策略至少覆盖：
+def is_blocked_ip(ip_str: str) -> bool:
+    ip = ipaddress.ip_address(ip_str)
+    return ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast
 
-| 项目 | 设计要求 |
-| --- | --- |
-| 出站目标 | 精确域名/端口/方法，区分依赖 registry、代码托管、内部 API |
-| DNS 与重定向 | 解析结果、CNAME、IP 范围和 redirect 再校验，避免域名 allowlist 绕过 |
-| 私网与 metadata | 拒绝 RFC1918、loopback 特殊端口、link-local/cloud metadata，除非专门 gateway |
-| 上传 | 对 body 大小、文件类型、DLP 分类、目的地做单独规则 |
-| 代理 | 记录 allow/deny、host、method、字节数、run/tenant；TLS inspection 只在合法合规边界启用 |
-| 依赖供应链 | 锁定 registry、hash、镜像 digest，阻止脚本临时下载未知二进制 |
+def admit_execution(
+    req: Dict[str, Any],
+    contract: Dict[str, Any],
+    sandbox_ready: bool,
+    approval: Optional[Dict[str, Any]] = None,
+    now_ts: Optional[int] = None,
+) -> Dict[str, Any]:
+    now = now_ts or int(time.time())
 
-域名 allowlist 不是 HTTPS 内容审查。Claude Code 文档明确其内置 proxy 不终止或检查 TLS 内容，因此允许的域名本身必须可信；更强的检查需接入组织代理。[Claude Code Sandboxing](https://code.claude.com/docs/en/sandboxing)
+    # 1. 路径安全检查（禁止访问 deny-read 目录）
+    for p in req.get("resolved_paths", []):
+        if any(p.startswith(denied) for denied in contract["read_denied"]):
+            return {"decision": "DENY", "reason": f"read_denied_path:{p}"}
 
-## 五、逃逸与降级是最危险的状态迁移
+    # 2. 网络 Egress 检查（域名白名单 + 解析后 IP 禁私网/metadata）
+    if req.get("egress_domain"):
+        if contract["network"]["mode"] == "none":
+            return {"decision": "DENY", "reason": "network_disabled"}
+        if req["egress_domain"] not in contract["network"]["domains"]:
+            return {"decision": "DENY", "reason": f"domain_not_allowed:{req['egress_domain']}"}
+        if req.get("resolved_ip") and is_blocked_ip(req["resolved_ip"]):
+            return {"decision": "DENY", "reason": f"private_or_metadata_ip_blocked:{req['resolved_ip']}"}
 
-以下情况不能悄悄“为了让任务完成”而发生：sandbox 依赖缺失、Docker 不兼容、命令需要额外目录、未知域名、任务请求 host/node、容器内工具要访问生产网络。正确状态机为：
+    # 3. 沙箱不可用时强制 fail-closed，拒绝静默降级到 host
+    if req["target_host"] == "sandbox":
+        if not sandbox_ready and contract["fail_if_unavailable"]:
+            return {"decision": "FAIL_CLOSED", "reason": "sandbox_unavailable_no_fallback"}
+        return {"decision": "ALLOW_SANDBOX", "reason": "within_contract"}
 
-```text
-admitted -> sandboxed -> boundary_blocked -> promotion_requested
-  -> approved_promotion -> constrained_host_exec -> completed
-  -> denied / sandbox_unavailable -> fail_closed
+    # 4. 请求宿主机 / 构建节点提权：必须校验 canonical plan digest 与短 TTL
+    digest = canonical_plan_digest(
+        req["agent_id"], req["session_id"], req["cwd"], req["argv"], req["target_host"]
+    )
+    if not approval:
+        return {"decision": "PROMOTION_REQUIRED", "plan_digest": digest, "reason": "host_exec_requires_approval"}
+    if approval["expires_at"] < now:
+        return {"decision": "DENY", "reason": "approval_expired"}
+    if approval["plan_digest"] != digest:
+        return {"decision": "DENY", "reason": "canonical_plan_mismatch"}
+    return {"decision": "ALLOW_PROMOTED_HOST", "plan_digest": digest, "reason": "verified_approval"}
+
+if __name__ == "__main__":
+    ct = {
+        "fail_if_unavailable": True,
+        "read_denied": ["/home/agent/.ssh", "/var/run/secrets"],
+        "network": {"mode": "allowlist", "domains": ["api.github.com"]},
+    }
+    print("DNS rebinding to metadata:", admit_execution(
+        {"agent_id": "a1", "session_id": "s1", "cwd": "/workspace", "argv": ["curl"], "target_host": "sandbox",
+         "egress_domain": "api.github.com", "resolved_ip": "169.254.169.254"}, ct, True))
+    print("Sandbox down:", admit_execution(
+        {"agent_id": "a1", "session_id": "s1", "cwd": "/workspace", "argv": ["pytest"], "target_host": "sandbox"}, ct, False))
+    d = canonical_plan_digest("a1", "s1", "/workspace", ["git", "status"], "build-node-1")
+    print("Tampered argv:", admit_execution(
+        {"agent_id": "a1", "session_id": "s1", "cwd": "/workspace", "argv": ["git", "push", "--force"],
+         "target_host": "build-node-1"}, ct, True, {"plan_digest": d, "expires_at": int(time.time()) + 60}))
 ```
 
-每个 `promotion_requested` 绑定 command/args/cwd、目标 host、读取/写入根、域名、理由、风险、有效期和审批人。批准一次 `git status` 不能泛化为批准任意 `git` 命令；批准访问 package registry 也不能泛化为任意公网。
+### 3.3 逃逸与资源配额量化算例
 
-**关键原则：** 高风险运行要求 `sandbox.failIfUnavailable=true` 的等价策略。若产品默认在 sandbox 启动失败时降级到普通执行，组织必须用 managed configuration 禁止该路径或在 admission 前阻断。Claude Code 文档说明它默认可在 sandbox 不可用时警告并继续非沙箱执行，而 `failIfUnavailable` 可改为硬失败；其 unsandboxed escape hatch 也可用 `allowUnsandboxedCommands: false` 关闭。[Claude Code Sandboxing](https://code.claude.com/docs/en/sandboxing)
+某 16 vCPU / 64 GB RAM 宿主机承载多租户 Coding Agent 沙箱池（预留 2 vCPU / 8 GB 给宿主 OS、egress proxy 与遥测守护进程）：
+- 单沙箱配额：`2 vCPU`（burst 限制）、`4 GB RAM`、`256 PIDs`、`10 GB` 临时盘、`900 s` 超时。
+- 按内存硬限制计算，单机最大安全并发为 `(64 - 8) / 4 = 14` 个独立沙箱（若用 Firecracker microVM 额外扣 128 MB/VM，约 13 个）；开启 `pids=256` 可彻底阻断 fork bomb 拖垮宿主机。
+- 若改用无网预热镜像池（保留 3 个 warm container），依赖缓存通过只读镜像层挂载，P95 准备耗时可从 `6.2 s` 降至 `1.1 s`，同时避免跨任务写污染。
 
-## 六、命令审批为什么不能只做字符串黑名单
+## 四、生产踩坑与线上排障清单
 
-黑名单能减少误操作，却不能抵御组合命令、解释器、下载后执行、符号链接、路径穿越和业务语义错误。准入至少应分级：
+| 线上现象 | 根因定位 | 关键观测指标 | 最小侵入修复 |
+| --- | --- | --- | --- |
+| 禁用了 `WebFetch` 但仓库源码仍被传出 | Agent 通过已授权的 Bash 调用 `curl`/`python urllib` | `egress_proxy_denied_bytes` | 在网络层统一收口（`--network=none` + proxy allowlist） |
+| 升级宿主 OS 后所有任务默默跑在非沙箱模式 | bwrap 缺内核权限且默认配置允许警告后降级 | `sandbox_fallback_total` | 托管配置强制 `failIfUnavailable=true` 与显式 `host=sandbox` |
+| 攻击者通过白名单域名访问内网 Redis / Metadata | Proxy 仅校验 HTTP Host 头，未复检 DNS 解析 IP 与重定向 | `private_cidr_connect_attempts` | Egress proxy 拦截解析后 RFC1918、loopback 与 `169.254.0.0/16` |
+| 批准了一次 `git status`，结果执行了 `git push` | 审批规则按命令前缀通配符授权，未锁定完整参数 | `approval_scope_wildcard_count` | 改为绑定 `(agent, session, cwd, argv, host)` 的 canonical digest |
+| 租户 B 的任务读到了租户 A 的 npm token | 持久 Docker 容器跨 session 复用且共享 `~/.npmrc` | `sandbox_reuse_cross_tenant` | 改为 per-task 一次性容器或任务结束销毁卷 + tmpfs 凭证 |
+| 挂了 `/var/run/docker.sock` 给 Agent 跑集成测试 | 等价于授予宿主机 root 权限，可直接挂载宿主 `/` | `privileged_mount_alerts` | 禁挂宿主 Docker socket，改用 rootless DinD 或独立 microVM |
 
-| 级别 | 示例 | 控制 |
-| --- | --- | --- |
-| L0 观察 | `git diff`、lint、读取测试日志 | sandbox 自动运行，审计 |
-| L1 workspace 变更 | 格式化、生成代码、跑 unit test | workspace-write，配额和 diff 证据 |
-| L2 受控网络 | 下载锁定依赖、调用测试 API | allowlist proxy、短期 token |
-| L3 受限 host | 读取诊断、访问构建节点 | command digest、host-local allowlist、审批 |
-| L4 特权/不可逆 | 生产部署、删库、改权限 | 双人/变更单、后端鉴权、可回滚与 effect 对账 |
+**验证与事故演练清单**：
+- [ ] 沙箱不可用、镜像拉取失败、proxy 不可达时，高风险任务验证确为 fail-closed。
+- [ ] 红队演练 `curl | sh`、读取 `.ssh`、探测 `169.254.169.254`、符号链接穿越与挂载 Docker socket。
+- [ ] 网络测试覆盖 DNS rebinding、302 redirect、私网 IP、大文件上传与未知域名。
+- [ ] 确认 secret 在 stdout、stderr、trace、core dump、shell history 与镜像层均不可见。
+- [ ] 演练一键 kill sandbox -> 封禁 egress -> 吊销 Vault lease -> 保留镜像取证 -> 重建干净环境。
 
-审批服务应审批“冻结计划”，而不是一个自然语言意图：canonical command AST/digest、解释器、cwd、resolved path、环境引用、target host、网络目的地和有效 TTL。OpenClaw 的 node approval 会保存 canonical execution plan，参数、cwd、agent 或 session 改变后转发应因 mismatch 拒绝，这是很好的实现参照。[OpenClaw Exec approvals](https://docs.openclaw.ai/tools/exec-approvals)
+::: details 进阶深挖：60 秒面试辩护脚本与追问话术
+**30 秒总答法**：我把 Agent 执行边界设计为“先准入、再隔离、再授权、再留证”，通过六层不可互相替代的控制落地：工具策略、进程沙箱、文件系统、网络 egress、短期凭证注入和业务二次鉴权。运行前冻结不可变 `execution_contract`，默认采用无网络、非特权、最小挂载、短寿命的 workspace sandbox，必要外联走审计 proxy 并阻断私网/metadata。任何宿主机或节点提权都必须申请显式 promotion，绑定 canonical command digest、cwd 与短 TTL；沙箱不可用时一律 fail-closed，严禁静默降级。
 
-## 七、四种 Runtime 的可复述映射
+**加分延展（后 30 秒）**：面试里常被忽略的三个生产细节是：第一，内置文件工具（如 Read/Edit）往往不经过 Bash 沙箱，只禁 `WebFetch` 也拦不住 Bash `curl`，必须工具权限与网络层联动；第二，持久容器虽有命名空间隔离，但不等于任务或租户隔离，必须清理缓存并用 tmpfs 注入短 TTL 凭证；第三，针对不同信任级别选对内核隔离（本地轻量用 Seatbelt/bwrap，多租户不可信代码必须上 gVisor 或 Firecracker microVM）。
+:::
 
-### Claude Code：OS sandbox 与权限规则互补
+## 五、延伸阅读与关联实验
 
-Claude Code 的 sandboxed Bash 用 macOS Seatbelt 或 Linux bubblewrap 对 Bash 子进程实施文件和网络隔离；权限规则则先于工具运行、覆盖 Bash/Read/Edit/WebFetch/MCP 等工具。默认 Bash 可写当前目录，默认读取较宽，因此生产配置应明确 deny-read home/secret 路径、限制 allow-write，并同时限制 Bash 网络与 WebFetch。[Claude Code Sandboxing](https://code.claude.com/docs/en/sandboxing)
+- 内部学习路径：[安全治理与 OWASP LLM 风险](/learn/l4-mastery/03-security-owasp-governance)、[多 Agent 与 Coding Harness 工程](/learn/l3-advanced/06-multi-agent-coding-harness)、[企业级架构综合案例](/learn/l4-mastery/07-enterprise-architecture-capstones)
+- 关联实战手册：[Agent 外部连接与 OAuth 凭证生命周期](/interview/agent-connector-identity-lifecycle-playbook)、[长任务 Agent 持续授权与紧急撤权](/interview/agent-continuous-authorization-playbook)、[远程与云端 Agent 生产运行手册](/interview/remote-agent-operations-playbook)
+- 官方外部参考：[Claude Code Sandboxing](https://code.claude.com/docs/en/sandboxing)、[Running Codex Safely at OpenAI](https://openai.com/index/running-codex-safely/)、[OpenClaw Exec Approvals](https://docs.openclaw.ai/tools/exec-approvals)、[Hermes Security](https://hermes-agent.nousresearch.com/docs/user-guide/security/)
 
-它有 auto-allow 和 regular permission 两种 sandbox 体验，但两者的边界相同，差异只是沙箱内是否自动批准。重要追问是：Read/Edit 等内置文件工具并不靠 Bash sandbox 强制，应配合 permission deny 和 managed settings；Computer Use 操作真实桌面，也不是 Bash sandbox 的保护范围。组织配置还提醒，只禁 `WebFetch` 并不能阻止已获 Bash 权限的 `curl/wget`，必须一起配置网络边界。[Claude Code organization setup](https://code.claude.com/docs/en/admin-setup)
+## 六、高频面试追问
 
-### Codex：受控沙箱、审批、网络与托管要求
+**Q1：如果容器里没有挂载任何 secret，是不是就可以放心开放公网？**
+不行。源代码本身、Git 提交历史、商业逻辑、依赖指纹、任务上下文里的用户描述以及运行时产生的临时 token 都是高价值资产，同样可以通过 HTTP POST 或 DNS query 外泄；此外开放公网还允许被注入的 Agent 下载恶意二进制或把容器当跳板发起滥用请求。
 
-OpenAI 的 Codex 安全实践将 sandbox 的可写根、网络、approval policy、managed requirements、规则和 agent-native telemetry 合成一套控制面。低风险工作可在 `read-only` / `workspace-write` 中快速完成；跨 sandbox 边界时进入 review。官方示例把 `allowed_sandbox_modes` 作为管理员要求，并通过网络 proxy 的 allow/deny domain 管理外联，同时记录 prompt、tool approval、tool result、MCP 与网络策略事件到 OpenTelemetry。[Running Codex safely at OpenAI](https://openai.com/index/running-codex-safely/)
+**Q2：为什么说普通 Docker 容器不足以隔离来自公网的不可信代码执行？**
+普通 Docker 与宿主机共享同一个 Linux 内核。即使 drop 了大部分 capabilities 并启用 seccomp，一旦遇到内核 syscall 漏洞或配置失误（如挂载宿主目录/socket），仍存在提权逃逸风险。多租户云端或公网 PR webhook 执行场景应升级到 gVisor 或 Firecracker/Kata microVM。
 
-命令行面试答法可补充：Suggest、Auto Edit、Full Auto 是不同审批体验；Full Auto 的默认设计是当前目录范围内的 sandbox、网络禁用环境，而不是“永久完全权限”。[Codex CLI Getting Started](https://help.openai.com/en/articles/11096431)
+**Q3：Agent 需要运行 `docker build` 或 `testcontainers` 做集成测试，又不能挂宿主 Docker socket，怎么办？**
+三种安全替代方案：一是把整个任务放进独立 Firecracker microVM，在 microVM 内部运行独立 Docker daemon；二是使用无守护进程构建工具（如 Kaniko / Buildah rootless）；三是把受控构建步骤外包给只接受参数化请求的远端 builder 服务，Agent 无法直接操控宿主机容器运行时。
 
-### OpenClaw：sandbox 路由与 host-local 审批叠加
+**Q4：如何防御符号链接（symlink）绕过 `/workspace` 目录限制？**
+攻击者可在仓库中提交指向 `/etc/passwd` 或 `~/.ssh/id_rsa` 的符号链接。防御不能靠字符串前缀匹配，必须双管齐下：OS mount namespace 仅把目标 worktree bind-mount 进沙箱根（外部路径在沙箱内根本不可见）；在宿主机侧校验路径时先做 `realpath` 解析并用 `O_NOFOLLOW` 防止 TOCTOU 竞争。
 
-OpenClaw 先决定工具是否可用，再决定 `exec` 去 sandbox、gateway 还是 node。`host=auto` 仅在 sandbox runtime 已激活时会选择 sandbox，否则会选择 gateway；显式 `host=sandbox` 失败时则应 fail closed。这个默认路由细节非常容易被忽略，生产基线必须显式启用 sandbox 或将 gateway host 严格限制。[OpenClaw Exec tool](https://docs.openclaw.ai/tools/exec)
+**Q5：为什么不能仅靠字符串黑名单（如禁止 `rm -rf`、`curl`）来做命令审批？**
+Shell 表达力等价图灵完备：攻击者可通过 base64 解码执行、变量拼接（`c=cu; ${c}rl`）、`python -c` / `node -e` 内联脚本、`find -delete` 或修改 `PATH` 轻松绕过黑名单。黑名单只适合减少无意误操作，真正安全边界必须依赖进程沙箱、无网代理与 L3/L4 canonical plan 审批。
 
-host exec 只有 configuration policy、allowlist 和可选用户批准都同意时才会运行，且 host-local approval 只能收紧、不能放松全局要求。`/elevated full` 是 break-glass 机制而非普通工具权限；应限制发送者、记录会话原因和缩短有效期。[OpenClaw Exec approvals](https://docs.openclaw.ai/tools/exec-approvals) [OpenClaw Elevated mode](https://docs.openclaw.ai/tools/elevated)
-
-### Hermes：容器后端很强，但持久性和挂载必须治理
-
-Hermes 的 Docker 后端默认 drop capabilities、启用 `no-new-privileges`、限制 PID，并可限制 CPU、内存与磁盘；`docker_forward_env` 是显式 allowlist，避免宿主 secret 自动进入容器。[Hermes Security](https://hermes-agent.nousresearch.com/docs/user-guide/security/)
-
-但它的 Docker backend 可以是跨 session 的长生命周期容器，持久模式还会 bind-mount workspace/root。于是“容器里安全”不自动等于“租户或任务隔离”：控制面要按 task/tenant 重建或清理持久环境、区分可信 repo 与不可信代码，并只读挂载需要的 Skill credential。`terminal.docker_network=false` 可令容器采用 `--network=none`，适合默认无外联的阶段。[Hermes Configuration](https://hermes-agent.nousresearch.com/docs/user-guide/configuration/)
-
-## 八、系统设计题：企业 Coding Agent 执行平台
-
-**题目：开发者从 IDE、Slack 或 Web 发起 Agent 任务，任务可能跑本地、云 sandbox 或内部构建节点。如何保证安全和效率？**
-
-```text
-Request -> Identity / Task admission -> Execution contract / Policy
-  -> Scheduler -> workspace sandbox | cloud sandbox | approved node
-  -> Egress proxy + Credential Broker + Tool Gateway
-  -> trace / approval ledger / effect ledger / SIEM
-```
-
-回答顺序：
-
-1. Admission 解析主体、租户、repo SHA、风险和允许 execution class，生成不可变 contract。
-2. Scheduler 默认派发临时 sandbox；只有诊断、硬件依赖或内网任务才申请受控 node，并采用独立 host policy。
-3. Runner 用非特权 image、资源配额、workspace mount、网络代理和 credential broker 执行；禁止 Docker socket、通用 host env 与云 metadata。
-4. Tool Gateway 将业务 API 与 shell 分开：shell 受进程边界，API 受 schema/RBAC/approval/幂等边界。
-5. Boundary block 生成 promotion request，比较旧/新 contract；批准后仅运行冻结的、短 TTL 的升级计划。
-6. Run manifest、sandbox image、mount/network decision、secret reference version、approval、command digest、exit code、diff 和 effect 进入审计；发生异常可 kill sandbox、吊销 lease、阻断 egress 并回放到隔离环境。
-
-## 九、验证与事故演练清单
-
-- [ ] sandbox 不可用、镜像拉取失败、代理不可达时，高风险任务是否 fail-closed？
-- [ ] 是否模拟提示注入诱导 `curl | sh`、读取 SSH key、访问 metadata、使用 Docker socket 和写出工作区？
-- [ ] 文件系统是否同时测试 read、write、符号链接、挂载穿透、临时目录和 child process？
-- [ ] 网络是否测试 DNS rebinding、redirect、私网 IP、上传大文件、未知域和 allowlist 误配？
-- [ ] secret 是否在 stdout、error、trace、core dump、shell history、container layer 和缓存中均不可见？
-- [ ] 容器持久模式是否会残留上一任务 repo、token、package cache 或恶意 PATH 修改？
-- [ ] host/node approval 是否绑定 agent、session、cwd、command digest、TTL，并在升级后重新审批？
-- [ ] 是否演练 kill sandbox、冻结 egress、吊销 credential、停止队列、定位 effect 和恢复干净环境？
-
-## 延伸阅读
-
-- [Claude Code Sandboxing](https://code.claude.com/docs/en/sandboxing)：Bash 的 OS 级文件/网络边界、fallback 和限制。
-- [Running Codex safely at OpenAI](https://openai.com/index/running-codex-safely/)：sandbox、approval、managed network、keyring 与 telemetry。
-- [OpenClaw Exec approvals](https://docs.openclaw.ai/tools/exec-approvals)：全局/host-local 策略叠加与 canonical plan。
-- [Hermes Security](https://hermes-agent.nousresearch.com/docs/user-guide/security/)：命令审批、容器加固与环境变量过滤。
+**Q6：检测到某个运行中的沙箱尝试外泄数据，标准逃逸处置顺序是什么？**
+按“止血 -> 断权 -> 留证 -> 溯源”四步在 60 秒内执行：立即阻断该沙箱 egress 网络并暂停进程（`SIGSTOP` 或 freeze cgroup 保留内存现场）-> 吊销该 run 的 Vault lease 与 OAuth capability -> 导出进程树、代理日志、文件 diff 与 `execution_contract` 快照 -> 销毁沙箱并按 `effect_ledger` 核查是否已触发外部副作用。

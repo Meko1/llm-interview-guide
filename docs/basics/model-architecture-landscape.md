@@ -1,154 +1,241 @@
+---
+title: "模型架构谱系与选型"
+stageId: l2-foundation
+trackRole: deep-dive
+order: 110
+difficulty: 基础
+readingTime: 17 分钟
+updated: "2026-12"
+prerequisites:
+  - text: LLM 核心心智模型
+    link: /learn/l1-starter/01-mental-model
+  - text: 应用开发者的底层原理必修课
+    link: /learn/l2-foundation/01-internals-for-app-devs
+outcomes:
+  - 按注意力可见性、训练目标与推理状态机制区分六大主流模型架构家族
+  - 阐明通用生成收敛到 Decoder-only 与稀疏 MoE 的工程动因，以及何时应坚持 Encoder-only
+  - 结合任务类型、延迟预算与显存约束完成 2026 生产级多架构组合选型
+---
+
 # 模型架构谱系与选型
 
-> 面试里问“Transformer 有哪些架构”时，不要只报出 BERT、GPT、T5 三个名字。更完整的回答是：先按**信息可见性和训练目标**划分 Encoder-only、Decoder-only、Encoder-Decoder；再解释它们分别擅长表示、生成和条件生成；最后落到今天为什么通用 LLM 几乎都选择 Decoder-only，以及何时不应该盲从这一选择。
+> 面试被问到“主流大模型架构有哪些”时，不能停留在 BERT / GPT / T5 的 2020 年三分法。本文从**信息可见性、计算稀疏度与解码状态机制**切入，系统梳理 Encoder-only、Encoder-Decoder、Dense Decoder-only、Sparse MoE、Linear/Hybrid SSM 与 Diffusion LLM 六大家族，并给出 2026 应用架构选型矩阵；MoE 内部算账见 [MoE 混合专家模型](/basics/moe)，扩散语言模型细节见 [Diffusion LLM](/advanced/diffusion-llm)。
 
-## 一、先建立一张架构地图
+## 一、问题定义与 2025-2026 现状校准
 
-语言模型的输入是 token 序列，输出可能是一个类别、一个向量、被填空的片段，或一段新的 token 序列。架构选择的本质，是决定每个位置在计算时能看见哪些 token，以及训练时让它预测什么。
-
-| 家族 | 代表 | 可见性 | 常见目标 | 最擅长的任务 | 主要代价 |
-| --- | --- | --- | --- | --- | --- |
-| Encoder-only | BERT、RoBERTa | 双向，看完整输入 | MLM、对比学习 | 分类、检索、重排、表示学习 | 不能自然自回归长生成 |
-| Decoder-only | GPT、Llama、Qwen | 因果，只看左侧 | Next Token Prediction | 对话、代码、通用生成、工具调用 | 长上下文注意力和 KV Cache 成本高 |
-| Encoder-Decoder | T5、BART | 编码器双向，解码器因果 | Seq2Seq、去噪 | 翻译、摘要、受控转换 | 两套堆栈，通用规模化生态较弱 |
-| Prefix/Infilling | GLM、FIM 代码模型 | 前缀或洞填可见 | Span corruption、FIM | 编辑、补全、中间插入 | 训练和服务模板更复杂 |
-| 混合/状态空间 | Jamba、Mamba 混合 | 视模块而定 | 自回归或混合目标 | 超长序列、低内存 | 工具链和经验尚不如 Transformer 成熟 |
-
-这里的“能看见”不是产品权限，而是 attention mask。它决定了位置 `t` 的 hidden state 是否依赖未来位置。因果 mask 把未来分数置为极小值，因此 softmax 后未来位置的权重为零；双向 mask 则允许 token 同时读左右文。
+语言模型的架构选择本质上决定三件事：**每个 token 能看见哪些上下文（Attention Mask）**、**训练时优化什么目标**、以及**推理每生成一个 token 需维持多大状态**。
 
 ```text
-Encoder:  x1 <-> x2 <-> x3 <-> x4
-Decoder:  x1 ->  x2 ->  x3 ->  x4
-Seq2Seq:  source 全互看  =>  target 从左到右生成，并 cross-attend source
+Encoder-only:     x1 <-> x2 <-> x3 <-> x4                  (双向全可见，输出表示向量)
+Decoder-only:     x1 ->  x2 ->  x3 ->  x4                  (因果单向，链式自回归生成)
+Encoder-Decoder:  src(双向) ==CrossAttn==> tgt(因果单向)    (源/目标堆栈解耦)
+Hybrid SSM:       [SSM 线性递推状态 S_t] x K + [全局 Attn]  (常数状态 + 周期精确回忆)
+Diffusion LLM:    [M, M, x3, M] => [x1, M, x3, x4] => 全文  (双向并行迭代去掩码)
 ```
 
-## 二、Encoder-only：为什么它仍然没有过时
+截至 2025-2026 年，生产生态呈现“**顶层生成统一、底层检索与专用路径分化**”的格局：
 
-Encoder-only 模型的目标不是“接着写”，而是得到对整段输入足够有信息量的表示。BERT 的经典训练法是 Masked Language Modeling：把部分 token 替换为特殊标记，再利用左右文还原它。因为预测位置能看见两侧，模型很适合判断一句话整体表达了什么。
+1. **通用对话与 Agent 底座收敛至 Decoder-only + 稀疏 MoE**：大厂旗舰（DeepSeek-V3/R1、Qwen3-MoE、GPT/Claude 系列）几乎全部采用因果 Decoder-only；中大参数段普遍通过 MoE 将总容量与单 token 激活计算解耦。
+2. **Encoder-only 在检索、精排与安全护栏中不可替代**：ModernBERT（引入 RoPE、FlashAttention 与 8K 上下文）、BGE-M3、GTE 等双塔/交叉编码器以极低延迟支撑 RAG 召回、Rerank 与实时内容风控。
+3. **混合线性/SSM 与扩散语言模型进入可用区间**：Jamba、MiniMax-01、Qwen3-Next 等混合架构将长上下文 KV Cache 压低数倍；LLaDA、Mercury、Gemini Diffusion 等离散扩散模型在代码编辑与低延迟批量草稿上展现每秒千 token 级吞吐潜力。
 
-### 2.1 表示、池化与向量检索
+## 二、核心机制、架构与选型对比
 
-给定 token hidden states `H = [h_1, ..., h_n]`，下游需要把变长序列压成固定维度向量。常见做法包括：
+### 2.1 六大架构家族全景对比
 
-- 取 `[CLS]` 位置：训练目标显式让该位置汇聚全局信息时可用。
-- Mean pooling：对有效 token 求均值；必须排除 padding，否则短文本会被零向量稀释。
-- Last-token pooling：更常见于 decoder 型 embedding 模型，但受模板影响。
-- 多向量表示：一个文档保留多个 token 向量，查询时做 late interaction，以更高成本换取细粒度匹配。
+| 架构家族 | 代表模型 | 可见性 / 解码方式 | Prefill 复杂度 | 单步 Decode 状态 | 典型长文本上限 | 核心优势与主要代价 |
+| --- | --- | --- | ---: | ---: | ---: | --- |
+| Encoder-only | ModernBERT / BGE-M3 / RoBERTa | 双向 / 非自回归 | $O(L^2)$ | 无 KV Cache | 8K | 语义表示密度高、延迟极低；无法自然流式长生成 |
+| Encoder-Decoder | T5 / Flan-T5 / BART | 源双向 + 目标因果 | $O(L_s^2 + L_t^2)$ | $O(L_s + L_t)$ | 16K | 条件转换归纳偏置强；双堆栈维护与通用规模化生态弱 |
+| Dense Decoder-only | LLaMA-3 / Qwen3-8B / Gemma-3 | 因果 / 逐 token | $O(L^2)$ | $O(L \cdot H_{kv})$ | 128K | 生态最成熟、端侧/小卡显存紧凑；大参数单步 FLOPs 高 |
+| Sparse MoE Decoder | DeepSeek-V3 / Qwen3-235B-A22B | 因果 / 稀疏激活 | $O(L^2)$ | $O(L \cdot H_{kv})$ | 128K-256K | 大容量低激活 FLOPs；全专家驻留显存、低并发受带宽限制 |
+| Linear / Hybrid SSM | Mamba-2 / Jamba / Qwen3-Next | 因果 / 混合递推 | $O(L)$ 主导 | $O(1)$ + 少量 $O(L)$ | 256K-1M+ | 超长序列吞吐高、显存平缓；纯 SSM 远距精确复制弱于全局 Attn |
+| Diffusion LLM | LLaDA / Mercury / Gemini Diffusion | 双向 / 并行去掩码 | $O(S \cdot L^2)$ | 定长画布 $O(L)$ | 32K-128K | 多 token 并行生成、擅长全局改写；定长预测与 KV 复用受限 |
 
-检索并不等价于“把 BERT 最后一层平均一下”。用于语义检索的 embedding 模型通常还要经过对比学习：让 query 与正样本文档相近、与难负样本远离。若只把分类模型拿来余弦相似度排序，向量空间往往不具备可用的语义几何结构。
+注：Diffusion LLM 中 $S$ 为去噪迭代步数，通常远小于生成长度 $L_{\text{gen}}$；`Sparse MoE` 与 `Dense` 均结合 GQA 或 MLA 压缩 $H_{kv}$。
 
-### 2.2 面试追问：为什么 BERT 不适合直接聊天
+### 2.2 关键机制拆解
 
-标准 BERT 在预训练时习惯于看到被遮住位置两边的信息；生成第 `t` 个 token 时却没有未来 token 可看，这出现训练和推理的信息不对称。理论上可以迭代填空生成，但每次更新多个 mask 的过程难以像自回归解码那样稳定、流式且高效。因此“BERT 能不能生成”应回答为：可以设计生成式变体，但标准 BERT 的目标与服务路径都不是为开放式逐 token 生成准备的。
+**1. Encoder-only：池化方式与对比学习决定检索上限**
 
-## 三、Decoder-only：通用 LLM 的默认答案
+Encoder-only 通过 MLM（Masked Language Modeling）学习双向上下文表示 $H = [h_1, \dots, h_n]$，下游需将变长矩阵压为固定向量：
 
-Decoder-only 使用联合概率的链式分解：
+- `[CLS]` 池化：仅在预训练或微调阶段显式约束 `[CLS]` 汇总全局语义时有效。
+- **Mean Pooling**：对有效 token 取均值，必须乘以 `attention_mask` 排除 Padding，否则短句向量会被零位稀释。
+- **Last-token Pooling**：用于 Qwen3-Embedding 等 Decoder 改造型向量模型，对尾部模板 token 高度敏感。
+- **多向量（Late Interaction）**：如 ColBERT / BGE-M3，为文档保留每个 token 向量并在查询端做 `MaxSim`，精度更高但索引体积放大 $10\times$ 以上。
 
-$$p(x_1,\ldots,x_n)=\prod_{t=1}^{n}p(x_t\mid x_{<t})$$
+直接拿原始 BERT 分类权重算余弦相似度通常不可用，检索模型必须经过**对比学习（InfoNCE + 难负样本）**重塑向量空间几何结构。
 
-训练时，整段序列可以并行计算所有位置的 loss；推理时必须按 token 串行采样。这个看似简单的目标拥有极强的统一性：自然语言、代码、JSON、工具调用、图片编码后的离散 token 都可以被写成一个序列。模型只需要继续预测下一个 token，就能把不同任务统一到一个接口。
+**2. Decoder-only：概率链式分解与 FIM 洞填**
 
-### 3.1 为什么它能同时做问答、翻译和代码
+Decoder-only 将一切任务（问答、SQL、JSON、工具调用、多模态离散 token）统一为联合概率分解：
 
-关键不在于模型“内置了任务开关”，而在于上下文把任务定义写出来。例如：
+$$p(x_1, \dots, x_n) = \prod_{t=1}^{n} p(x_t \mid x_1, \dots, x_{t-1})$$
+
+同一底座按训练阶段分为三类 Checkpoint，**严禁混用 Chat Template 与采样参数**：
+
+- **Base**：纯续写模型，适合继续预训练或 Few-shot 评测。
+- **Instruct / Chat**：经 SFT 与偏好对齐，遵循角色边界、Output Contract 与拒答策略。
+- **Reasoning**：经可验证奖励强化学习（RLVR）训练，能在推理期分配动态思维链算力。
+
+针对 IDE 中间代码插入，单纯左到右续写看不到光标右侧语法约束。**Fill-in-the-Middle（FIM）**将样本重排为带哨兵标记的序列，让因果模型在不改网络结构的前提下利用右侧断言与闭合括号：
 
 ```text
-<system>你是翻译器</system>
-<user>把 "good morning" 翻成中文</user>
-<assistant>
+原始文件:  def calc(x): [光标待补全] return res * 2
+FIM 重排:  <fim_prefix>def calc(x): <fim_suffix> return res * 2<fim_middle>res = x + 1
 ```
 
-训练数据中大量的文本模式和指令样本，让模型学会把前缀当作条件。in-context learning 便是这种条件化能力的表现：少量示例不更新参数，却通过当前上下文改变下一 token 分布。它不是严格意义上的梯度学习，也不保证可靠；在生产场景仍要用约束、检索、评估和权限控制来补足。
+生产级代码补全除了选用经过 FIM 训练的底座，还需在外层 `Harness` 中约束可编辑区间、用 AST 截断越界生成、运行编译与单测，并展示 Diff 供人工确认。
 
-### 3.2 Causal mask 与 KV Cache 的连锁影响
+**Encoder 向量与 Decoder 改造向量的微调选型对照：**
 
-因果生成带来两件工程事实：
+| 向量模型形态 | 代表 | 典型参数量 | 池化方式 | 单条 P50 延迟（T4/L4） | 适用优先场景 |
+| --- | --- | ---: | --- | ---: | --- |
+| 经典 Encoder-only | BGE-M3 / ModernBERT | `150M - 568M` | Mean / `[CLS]` | `4 - 12 ms` | 高并发召回、多语言混合检索、护栏分类 |
+| Cross-Encoder 精排 | BGE-Reranker-v2-m3 | `278M - 568M` | 拼接打分头 | `25 - 45 ms`（Top-50） | 检索精排、消除双塔交互缺失 |
+| Decoder 改造型 | Qwen3-Embedding | `0.6B - 8B` | Last-token / 双向 Mean | `18 - 90 ms` | 指令条件检索、长代码跨文件匹配 |
 
-1. Prefill 阶段对 prompt 的所有 token 计算 K/V；该阶段可利用矩阵并行，通常关注 TTFT（time to first token）。
-2. Decode 阶段每生成一个 token，都要读取历史 K/V 并追加一组新的 K/V；该阶段受内存带宽和批处理策略限制，通常关注每 token 延迟与吞吐。
+**3. Encoder-Decoder：Cross-Attention 的受控转换价值**
 
-所以“长 prompt 为什么贵”不能只回答 token 多。长 prompt 会让 prefill 算力增加、attention 矩阵扩大、每层 KV Cache 占用更多显存，也会拖慢后续每一步 decode。详情可串到 [长上下文专题](/basics/long-context) 与 [Attention 与变体](/basics/attention)。
+$$\text{CrossAttention}(Q_{\text{target}}, K_{\text{source}}, V_{\text{source}})$$
 
-### 3.3 Base 模型、Instruct 模型与 Reasoning 模型
+BART（文本删改打乱去噪）与 T5（Span Corruption 哨兵还原）在**专用机器翻译、语音转写（Whisper）、OCR 文档解析与低成本结构化改写**中仍有很高性价比：源端仅编码一次，Decoder 每层共享静态源表示。
 
-- Base model：主要按自然文本分布续写，适合继续预训练或研究底座能力。
-- Instruct/chat model：经 SFT 与偏好对齐，更会遵循消息角色、输出格式和拒绝策略。
-- Reasoning model：通常在训练和推理阶段投入更多中间计算、验证或搜索，外在表现不应被简化为“提示词里加一句一步一步想”。
+**4. Linear / Hybrid SSM 与 Diffusion LLM：两条突破自回归瓶颈的路线**
 
-三者的权重、chat template、停止词与采样配置都可能不同。把 base checkpoint 直接套 chat API，或把不同系列的 tokenizer/template 互换，都是常见线上事故来源。
+- **Hybrid SSM（空间/状态换长度）**：纯 Mamba/线性注意力把历史压进固定维度状态矩阵 $S_t$，长文精确键值查找（Needle-in-a-Haystack / 复制长 UUID）天然弱于全局注意力。2025-2026 主流做法是以 `3:1` 至 `7:1` 的比例交替堆叠线性层与全局注意力层，兼顾百万级上下文显存与精确回忆。
+- **Diffusion LLM（迭代并行换速度）**：从全掩码画布出发，每步双向预测并按置信度解开一批 token，天然支持局部重写与高吞吐草稿输出；但在严格变长流式输出、Prefix Cache 增量复用以及复杂多步逻辑推理稳定性上仍在快速演进。
 
-## 四、Encoder-Decoder：条件生成仍然很有价值
+### 2.3 2026 应用架构选型决策矩阵
 
-Encoder-Decoder 将源序列和目标序列分开处理。Encoder 双向编码源文本；Decoder 自回归生成目标 token，并通过 cross-attention 读取 encoder states。
+| 业务场景 | 首选主架构 | 配套辅架构 | 核心验收指标 | 常见选型误区 |
+| --- | --- | --- | --- | --- |
+| 企业知识库 RAG | Dense / MoE Decoder | Encoder 双塔 + Cross-Encoder Reranker | Recall@20 / nDCG@10 / 引用忠实度 | 用大模型直接替代廉价精排，P95 延迟超标 |
+| 实时安全护栏 / 意图路由 | Encoder-only（ModernBERT） | 规则引擎 / 正则 | P99 `< 15 ms` / F1 / 误杀率 | 用 70B Decoder 做简单二分类 |
+| 高并发通用对话 / Agent | Sparse MoE Instruct | Semantic / Prefix Cache | TTFT / TPOT / 工具调用成功率 | 忽视全专家显存占用，单机小卡部署 OOM |
+| 端侧 / 私有化低预算部署 | 3B-14B Dense（INT4/FP8） | LoRA 场景适配器 | 显存占用 / tokens/s / Schema 合格率 | 盲目选用超大 MoE 导致 PCIe 卸载卡顿 |
+| IDE 中间补全与快速改写 | FIM 代码 Decoder / Diffusion | AST 解析 + 单测 Harness | 接受率 / 补全 P95 `< 250 ms` | 只测文件末尾续写，不测中间插入 |
+| 百万 token 日志/代码库分析 | Hybrid SSM + Global Attn | 离线摘要 / 分层索引 | 分桶 Needle / 首字延迟 / 单次成本 | 用 4K 短文榜单推断 512K 真实表现 |
 
-$$\text{CrossAttention}(Q_{target},K_{source},V_{source})$$
+## 三、可运行代码 / 配置样例或量化算例
 
-这很符合翻译、摘要、改写等任务的结构：输入是一段完整 source，输出是另一段条件于 source 的序列。相较将 source 与 target 全拼到 decoder-only prompt 中，它的归纳偏置更明确；但需要分别维护 encoder、decoder 与 cross-attention，预训练、服务、社区工具链和超大规模自回归数据复用上不如 decoder-only 统一。
+生产系统通常不是“选一个模型”，而是把不同架构编排在各自最优环节。下面先给出网关层多架构路由配置骨架，再用 Python 量化比较 **日均 100 万次请求的企业 RAG + 护栏管道** 在“全链路通用大模型”与“多架构混合编排”下的延迟与成本差异：
 
-### 4.1 BART、T5 与去噪目标
-
-- BART 会对输入施加删除、打乱、文本填空等噪声，再恢复原文。
-- T5 将任务统一写成“text-to-text”，使用 span corruption：把连续片段替换为 sentinel token，目标端按顺序还原缺失片段。
-
-这类目标让模型天然擅长改写和补全。面试中若被问“为什么 T5 不是纯生成模型”，要指出它当然会生成，但生成是以 encoder 对完整输入的表示为条件，而不是只靠前缀自回归地建模一个统一序列。
-
-## 五、代码补全和洞填：FIM 的必要性
-
-普通左到右模型适合在文件末尾续写，却不天然适合在已有前后文之间插入实现。Fill-in-the-Middle（FIM）把原序列切成 prefix、middle、suffix，并重排成可自回归预测的样式：
-
-```text
-<fim_prefix> 前缀 <fim_suffix> 后缀 <fim_middle> 中间代码
+```yaml
+# 网关层多架构分工路由配置样例
+routes:
+  input_guard:
+    arch: "encoder-only"
+    model: "modernbert-guard-base"
+    timeout_ms: 25
+    fallback: "rule-regex-blocklist"
+  rag_recall:
+    arch: "bi-encoder"
+    model: "bge-m3"
+    top_k: 50
+  rag_rerank:
+    arch: "cross-encoder"
+    model: "bge-reranker-v2-m3"
+    top_n: 8
+    timeout_ms: 80
+  answer_generate:
+    default:
+      arch: "sparse-moe-decoder"
+      model: "qwen3-30b-a3b-instruct"
+      prefix_cache: true
+    escalation_on_low_confidence:
+      arch: "sparse-moe-reasoning"
+      model: "deepseek-r1"
+      max_reasoning_tokens: 2048
+  code_infill:
+    arch: "fim-decoder"
+    model: "qwen-coder-fim"
+    stop_tokens: ["<fim_middle>", "<|endoftext|>"]
 ```
 
-训练过 FIM 的代码模型可以利用函数签名之后的调用方式、测试断言或 closing brace 等右侧信息生成中间部分。它不是 IDE 体验的小花招，而是改变训练样本组织方式来匹配编辑任务分布。面试追问可补充：生产系统还要限制可编辑范围、解析语法树、运行测试、展示 diff，并把“生成了文本”升级为“可验证的变更”。
+```python
+from dataclasses import dataclass
+from typing import List
 
-## 六、混合注意力与状态空间模型：理解而非神化
+@dataclass
+class StageCost:
+    name: str
+    arch: str
+    latency_ms: float
+    cost_per_1k_req_usd: float
 
-Transformer 的全注意力对长度为 `n` 的序列会构造或等价处理 `n x n` 交互，长序列时显存与带宽压力显著。状态空间模型（SSM）用递推状态压缩历史信息，理论上可线性扫描；线性注意力、滑动窗口、稀疏注意力则从不同路径降低长序列代价。
+def summarize(pipeline_name: str, stages: List[StageCost]) -> None:
+    total_ms = sum(s.latency_ms for s in stages)
+    total_usd_day = sum(s.cost_per_1k_req_usd for s in stages) * 1000  # 1M req/day
+    print(f"=== {pipeline_name} ===")
+    for s in stages:
+        print(f"  {s.name:<14} [{s.arch:<18}] {s.latency_ms:>6.1f} ms | USD {s.cost_per_1k_req_usd:>5.3f}/1k")
+    print(f"  TOTAL: {total_ms:.1f} ms P50 | USD {total_usd_day:.2f}/day (1M req)\n")
 
-混合架构常在部分层使用全局 attention 以保留精确检索能力，在其他层使用 SSM 或局部模块节省成本。评价它们时应看具体 workload：
+# 方案 A：全部交给旗舰 Dense/MoE Decoder 处理（意图 + 重排 + 生成 + 审核）
+all_decoder = [
+    StageCost("Intent+Guard", "Decoder-only", 180.0, 0.450),
+    StageCost("LLM Rerank",   "Decoder-only", 620.0, 2.400),
+    StageCost("RAG Answer",   "Sparse MoE",   950.0, 1.800),
+    StageCost("Output Audit", "Decoder-only", 210.0, 0.500),
+]
 
-- 是否需要精确复制远处的字符串、代码符号或引用？全局注意力通常更稳。
-- 是不是长传感器流、日志流或固定模式序列？递推模块的线性特性可能更有利。
-- 推理是否依赖既有 Transformer 生态、KV Cache、量化和并行实现？迁移成本必须计入。
+# 方案 B：多架构分工（Encoder 护栏/召回/精排 + MoE 生成，并复用 Prefix Cache）
+hybrid_arch = [
+    StageCost("Intent+Guard", "Encoder-only",   9.0, 0.008),
+    StageCost("Embed+Recall", "Bi-Encoder",    12.0, 0.005),
+    StageCost("Top50 Rerank", "Cross-Encoder", 38.0, 0.032),
+    StageCost("RAG Answer",   "Sparse MoE",   680.0, 0.950),
+    StageCost("Output Audit", "Encoder-only",  11.0, 0.010),
+]
 
-因此“SSM 会不会取代 Transformer”的好答案是：它解决的是序列效率与归纳偏置的一部分问题，混合架构很可能长期存在；选择应由数据、长度、精度和服务栈共同决定，而不是由单一复杂度公式决定。
+summarize("All-Decoder Pipeline", all_decoder)
+summarize("Multi-Architecture Pipeline", hybrid_arch)
+```
 
-## 七、架构选型的决策表
+上述算例中，多架构方案将端到端 P50 延迟从 **1960.0 ms** 降至 **750.0 ms**（下降 $61.7$%），日均模型推理成本从 **USD 5150.00** 降至 **USD 1005.00**（下降 $80.5$%），同时把 `Cross-Encoder` 精排与 `Encoder` 护栏解耦为独立可灰度组件。
 
-| 业务目标 | 优先模型形态 | 关键验证 | 常见误区 |
+## 四、生产踩坑与线上排障清单
+
+| 线上现象 | 根因定位 | 观测指标 / 排查信号 | 最小修复方案 |
 | --- | --- | --- | --- |
-| 文档相似度、召回、分类 | Encoder embedding/reranker | Recall@K、nDCG、难负例 | 只测余弦分数，不测检索任务 |
-| 开放问答、代码助手、工具调用 | Decoder-only instruct | 格式遵循、工具成功率、成本 | 只看榜单，不测真实 prompt |
-| 翻译、摘要、字段转换 | Seq2Seq 或受控 decoder | 忠实度、覆盖率、延迟 | 把流畅度误当事实正确 |
-| IDE 中间补全 | FIM 代码模型 | 编译、测试、编辑接受率 | 只测文件末尾续写 |
-| 超长日志/序列 | 长上下文或混合架构 | 长度分桶、needle、成本 | 用短 benchmark 推断长文本能力 |
+| 向量检索短文档分数虚高或全库区分度差 | Encoder Mean Pooling 未排除 Padding 位，或误用未做对比学习的 MLM 底座 | 任意两句不相关文本余弦相似度集中在 `0.75-0.92`（各向异性） | 池化时乘以 `attention_mask` 求加权均值，替换为经过 InfoNCE 微调的检索模型 |
+| 切换推理底座后输出不断复读或拒绝停止 | 把 Base Checkpoint 当 Instruct 使用，或跨家族混用 Chat Template / Stop Token | 生成长度频繁触达 `max_tokens`，输出中出现原始角色标签文本 | 严格锁定 `tokenizer_config.json` 模板与停止符 ID，在 CI 中加入模板快照单测 |
+| 长上下文混合 SSM 模型漏掉中段精确 ID / 金额 | 纯线性递推层状态容量有限，远距单点键值被高频噪声覆盖 | 分桶 Needle-in-a-Haystack 中 `> 64K` 精确复制准确率骤降 | 选用含全局注意力层的混合架构，或对关键结构化字段前置 RAG 精排提取 |
+| 代码补全在函数中间反复重写已有尾部代码 | 使用普通左到右续写模型而非 FIM 训练模型，无法感知光标后代码 | 补全 Diff 出现重复闭合括号、编译失败率升高 | 切换支持 FIM 特殊标记的代码模型，并在 Harness 中接入 AST 截断与单测校验 |
+| 小卡私有化部署 MoE 吞吐远低于同激活参数 Dense | 权重超出显存触发 CPU/PCIe Offload，每步 Decode 被总线带宽锁死 | `GPU Util < 15%`，PCIe 读带宽打满，TPOT 超过 `200 ms` | 显存不足时改用 INT4/FP8 Dense 小模型，或量化后确保全部专家常驻显存 |
 
-## 八、面试高频问答
+::: details 进阶深挖：Decoder 改造型 Embedding 为何在 2025-2026 崛起？
+传统观点认为 Encoder-only 双向注意力一定优于 Decoder-only 因果注意力。但在 2025-2026 年的 MTEB 榜单中，基于 0.6B-8B Decoder 底座改造的向量模型（如 Qwen3-Embedding、NV-Embed）表现突出，原因在于两方面：第一，Decoder 底座享受了数十万亿 token 的多语言与代码预训练红利，远超传统 BERT 的预训练规模；第二，微调阶段往往**去掉因果掩码恢复双向可见性**（如 LLM2Vec / NV-Embed），再结合指令前缀做对比学习。但在延迟预算 `< 15 ms`、CPU 或入门 GPU 场景下，100M-400M 参数的 ModernBERT / BGE 依然具备绝对性价比优势。
+:::
 
-### Q1：Encoder 和 Decoder 的核心差别是什么？
+## 五、延伸阅读与关联实验
 
-**答法：**核心是 attention 的可见性与训练目标。Encoder 通常双向读取完整输入，学习适合判别和表示的 contextual embedding；Decoder 用 causal mask，只看历史 token，优化下一个 token 概率，天然支持自回归生成。两者不是“一个编码、一个解码”这么浅，而是信息流不同导致能力和服务方式不同。
+- [Transformer 架构详解](/basics/transformer)：自注意力、残差与前馈子层的标准构造
+- [MoE 混合专家模型](/basics/moe)：稀疏路由、细粒度与共享专家、显存与算力账本
+- [线性注意力机制](/basics/linear-attention) 与 [状态空间模型（SSM）](/advanced/state-space-models)：线性扫描与混合层设计
+- [Diffusion LLM 扩散语言模型](/advanced/diffusion-llm)：离散去掩码并行生成原理与限制
+- [从数据到回答：LLM 全链路](/basics/llm-lifecycle-dataflow)：架构在训练、对齐与推理链路中的位置
+- [RAG 基础原理](/rag/rag-basics) 与 [长上下文专题](/basics/long-context)：检索与长窗口的协同边界
+- [Lab 03：混合检索 RAG 实验](/labs/lab03-hybrid-rag)：动手验证双塔检索、BM25 与重排组合效果
 
-### Q2：为什么现在几乎都是 Decoder-only？
+## 六、高频面试追问
 
-**答法：**它把多模态、语言、代码和工具调用统一成序列续写，数据规模容易扩大，训练目标简单且可并行，推理接口也统一。不是说它在每个子任务都最优；检索 embedding、rerank、低延迟分类仍常用 encoder，条件转换任务也可能采用 seq2seq。
+**Q1：Encoder-only、Encoder-Decoder 与 Decoder-only 的本质区别是什么？**
+核心区别在于**注意力可见性（Attention Mask）**与**训练目标**。Encoder-only 双向读取全文，优化 MLM 或对比学习，产出高密度语义表示；Decoder-only 施加因果掩码，优化下一 token 链式概率，天然适配流式生成；Encoder-Decoder 用双向 Encoder 编码源序列，再用因果 Decoder 通过 Cross-Attention 条件生成目标序列。
 
-### Q3：Decoder-only 训练可并行，为什么生成不能并行？
+**Q2：既然 Decoder-only 几乎统一了通用 LLM，为什么生产里还要保留 Encoder-only？**
+生成统一不代表子任务性价比最优。检索 Embedding、Cross-Encoder 精排、PII 检测、Prompt 注入分类等任务只需要固定向量或低维标签，无需逐 token 自回归。150M-500M 的 Encoder-only 可以在单次前向中完成双向上下文聚合，延迟与成本常比通用 Decoder 低 $10\times$ 至 $50\times$。
 
-**答法：**训练时真实后续 token 已知，可以 teacher forcing 一次计算每个位置的 loss；生成时第 `t+1` 个 token 依赖刚刚采样出的第 `t` 个 token，后者未知，所以必须逐步进行。speculative decoding 只能通过草稿模型和验证模型减少等待，不能消除这一因果依赖。
+**Q3：标准 BERT 能不能用来做开放式对话生成？**
+标准 BERT 的预训练目标假设预测位置同时拥有左侧与右侧上下文；逐 token 生成时右侧缺失，存在训练与推理分布不对称。虽然可以用迭代掩码采样做生成（Diffusion LLM 正是将这一思路在噪声调度与缩放上系统化后的产物），但原始 BERT 并非为稳定流式生成设计。
 
-### Q4：如何把架构知识讲成项目亮点？
+**Q4：Decoder-only 训练时可以并行，为什么推理生成必须串行？**
+训练采用 Teacher Forcing，整条真实序列已知，因果掩码保证位置 $t$ 只读 $1 \dots t$，因此所有位置的 loss 可在一次矩阵前向中并行计算。推理时第 $t+1$ 个 token 依赖第 $t$ 步刚采样出的结果，存在真实数据依赖。投机解码（Speculative Decoding）只能通过草稿猜测加批量验证降低等待，并未消除因果依赖。
 
-**答法：**说明决策、证据和边界。例如：“检索层使用双塔 embedding 保障召回，Top-50 后用 cross-encoder reranker 增强精排；回答层采用 instruct decoder，要求引用 chunk id。我们按查询长度分桶观察 prefill 成本，并在事实问答上降低温度。”这比“我们用了 Transformer 和向量库”更可验证。
+**Q5：SSM / 线性注意力会完全取代 Transformer 吗？**
+短期不会，长期主流是**混合架构**。固定大小的递推状态在信息论上存在压缩上限，面对需要精确回忆远处任意字符、长代码符号或跨页表格引用的任务时，全局 Softmax Attention 仍具优势。将大部分层替换为线性/SSM 以压缩 KV Cache，并保留少量全局注意力层负责精确检索，是当前工程最优折中。
 
-## 九、复习清单
-
-- 能在白板上画出三类架构的信息流与 mask。
-- 能写出 decoder 的概率链式分解，并解释训练/推理不对称。
-- 能说明为什么 embedding、reranker、生成模型不必是同一种架构。
-- 能从 FIM 解释代码 Agent 为什么需要 diff、编译和测试闭环。
-- 能在“更长上下文、更低延迟、更强精确检索”之间讲清取舍。
-
-下一篇建议阅读 [从数据到回答：LLM 全链路](/basics/llm-lifecycle-dataflow)，把架构放回训练、对齐、推理和应用系统中理解。
+**Q6：Diffusion LLM 相比自回归模型有哪些优势与短板？**
+优势在于每步可并行解开多个掩码位置，解码吞吐高，且双向可见性天然适合局部填空与全局代码重构；短板在于需要预先设定或动态扩展生成画布长度，难以像自回归模型那样直接复用增量 KV Cache，且在复杂多步严格逻辑一致性上仍在追赶旗舰自回归推理模型。

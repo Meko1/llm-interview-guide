@@ -1,104 +1,154 @@
+---
+title: "LLaMA 与 Qwen 架构演进：标准开源配方、逐代变更与商用选型"
+stageId: l2-foundation
+trackRole: deep-dive
+order: 222
+difficulty: 基础
+readingTime: 24 分钟
+updated: "2026-12"
+prerequisites:
+  - text: 经典模型盘点与架构谱系
+    link: /models/classic-models
+  - text: 归一化与激活函数
+    link: /basics/normalization
+  - text: 分词器与词表设计
+    link: /basics/tokenizer
+outcomes:
+  - 能够完整背诵并解释现代开源 LLM 标准配方（Decoder-Only + Pre-RMSNorm + SwiGLU + RoPE + GQA）的每项动机
+  - 能够逐代对比 LLaMA 1 / 2 / 3 / 4 与 Qwen 1 / 2 / 2.5 / 3 的架构、数据、词表与对齐变化
+  - 能够解释 Qwen3 用 QK-Norm 取代 QKV Bias 以及 LLaMA 3 扩词表到 128K 的收益与显存代价
+  - 能够在企业落地中准确抉择 Qwen vs LLaMA、Base vs Instruct 与协议合规边界
+---
+
 # LLaMA 与 Qwen 架构演进
 
-> LLaMA 和 Qwen 是开源大模型两条最重要的主线：前者奠定了"开源稠密模型"的标准架构，后者代表了中文/多语言开源模型的最高水平。面试中"讲讲 LLaMA 各代的区别""Qwen3 相比 Qwen2 改了什么"是经典考题——考的是你对**架构演进背后动机**的理解，而不是背参数表。
+::: tip 对应主线章节
+从应用开发者视角理解词表压缩率、KV Cache 与模型内部机制如何直接影响账单与延迟，请见 **[L2-01 面向应用开发者的模型内部机制](/learn/l2-foundation/01-internals-for-app-devs)** 与 **[L4-04 微调与后训练决策](/learn/l4-mastery/04-finetuning-and-adaptation)**。
+:::
 
-## 现代开源 LLM 的"标准配方"
+> **定位与姊妹页分工**：本页聚焦 **LLaMA（Meta）与 Qwen（阿里）两条开源主线的逐代架构演进、设计动机与商用对比**。更广的模型谱系见 [经典模型盘点](/models/classic-models)；DeepSeek MLA/MTP/GRPO 见 [DeepSeek 专题](/models/deepseek)；国内全厂商生态见 [中文大模型生态全景](/models/chinese-llm-landscape)。
 
-LLaMA 1 确立、后续几乎所有开源模型沿用的架构选型：
+## 一、2025-2026 现状校准：架构趋同、数据与 MoE 决胜
 
-| 组件 | 选择 | 取代了什么 | 原因 |
-| --- | --- | --- | --- |
-| 整体结构 | Decoder-only | Encoder-Decoder | 训练目标统一、推理可用 KV Cache |
-| 归一化 | **Pre-Norm + RMSNorm** | Post-Norm + LayerNorm | 深层训练更稳定、计算更省 |
-| 激活函数 | **SwiGLU** | ReLU/GELU | 门控结构效果更好 |
-| 位置编码 | **RoPE** | 绝对位置/可学习位置 | 相对位置性质 + 可外推 |
-| 注意力 | MHA → **GQA** | — | 压缩 KV Cache、提升推理吞吐 |
-| 偏置项 | 基本去掉 bias | — | 大模型下 bias 收益小、还省参数 |
+面试官问“LLaMA 1 到 3 架构几乎没变，为什么效果差了两个时代？”或“Qwen3 相对 Qwen2.5 改了什么？”，考察的不是死背参数表，而是**区分“哪些改动贡献能力上限，哪些改动服务训练稳定与推理经济性”**：
 
-> 面试一句话：**"现代开源 LLM ≈ Decoder-only + Pre-RMSNorm + SwiGLU + RoPE + GQA"**，先给出这个公式，再展开每一项的动机，是结构化作答的好开场。
+- **能力跃迁的主要驱动力**：预训练数据量与清洗配比（`1T -> 15T -> 36T` tokens）、高质量合成数学/代码数据、退火（Mid-training / Annealing）以及后训练 RLVR。
+- **架构微调的主要驱动力**：
+  - **省推理显存 / 成本**：MHA -> GQA、大词表提升压缩率、Dense -> MoE（Llama 4 与 Qwen3 旗舰全面转向 MoE）。
+  - **稳大规模训练**：Post-Norm -> Pre-RMSNorm、QKV Bias -> **QK-Norm** 压制注意力 logits 尖刺。
+  - **统一交互形态**：Qwen3 率先在开源全系引入**思考 / 非思考混合模式**。
 
-## LLaMA 系列演进
+### 现代开源 LLM 的“标准稠密配方”
 
-### 演进总览
+```text
+Modern Open LLM ≈ Decoder-Only + Pre-RMSNorm (+ QK-Norm) + SwiGLU + RoPE (高 base + YaRN) + GQA + 无 Bias + 128K~152K 大词表
+```
 
-| | LLaMA 1 (2023.02) | LLaMA 2 (2023.07) | LLaMA 3/3.1 (2024) |
-| --- | --- | --- | --- |
-| 参数规模 | 7B/13B/33B/65B | 7B/13B/70B | 8B/70B/405B |
-| 训练数据量 | 1.0~1.4T tokens | 2T tokens | **15T+ tokens** |
-| 上下文长度 | 2K | 4K | 8K → **128K**（3.1） |
-| 词表大小 | 32K（SentencePiece） | 32K | **128K**（tiktoken 系） |
-| 注意力 | MHA | 70B 用 GQA | **全系 GQA**（8 个 KV 头） |
-| 对齐 | 无（仅基座） | SFT + RLHF（Chat 版） | SFT + 拒绝采样 + DPO |
+## 二、LLaMA 系列逐代演进（Meta）
 
-### 每一代解决了什么问题
-
-**LLaMA 1：用缩放定律重新分配算力。** 核心思想来自 Chinchilla——同等算力下"小模型 + 更多数据"优于"大模型 + 少数据"，且 LLaMA 进一步**为推理成本优化**：13B 模型用 1T tokens "过量训练"，性能超过 GPT-3 175B。这确立了"训练多花钱、推理少花钱"的开源路线。
-
-**LLaMA 2：走向可用的对话模型。** 上下文翻倍到 4K；70B 引入 GQA 把 KV Cache 压缩 8 倍；首次开放 RLHF 对齐的 Chat 版本（拒绝采样 + PPO），并提出安全奖励模型与有用性奖励模型分开训练。
-
-**LLaMA 3：数据和词表的胜利。** 架构几乎没变（全系 GQA 是主要变化），提升主要来自：15T tokens 的高质量数据（大量质量过滤与去重）、128K 大词表（多语言/代码压缩率显著提升）、退火阶段（annealing）用高质量数据收尾。3.1 版本把 RoPE base 提高到 500,000 并配合持续预训练扩展到 128K 上下文，405B 是当时最大的开源稠密模型。
-
-> LLaMA 4（2025）转向 MoE 架构并引入超长上下文（千万级），标志着 Meta 也放弃了"纯稠密"路线——稠密模型扩参数的性价比已被 MoE 超越，参见 [MoE 专题](/basics/moe)。
-
-## Qwen 系列演进
-
-### 演进总览
-
-| | Qwen 1 (2023) | Qwen 2 (2024.06) | Qwen 2.5 (2024.09) | Qwen 3 (2025.04) |
+| 维度 | LLaMA 1 (2023.02) | LLaMA 2 (2023.07) | LLaMA 3 / 3.1 (2024) | Llama 4 Scout / Maverick (2025.04) |
 | --- | --- | --- | --- | --- |
-| 规模 | 1.8B~72B | 0.5B~72B + MoE | 0.5B~72B | 0.6B~32B 稠密 + MoE（235B-A22B 等） |
-| 训练数据 | ~3T | 7T | **18T** | **36T** |
-| 上下文 | 2K~32K | 32K~128K | 128K | 32K~128K（可扩展） |
-| 注意力细节 | QKV 加 bias | 全系 GQA + QKV bias | GQA + QKV bias | GQA + **QK-Norm（去掉 QKV bias）** |
-| 特色 | 152K 大词表 | DCA + YaRN 长上下文 | Coder/Math 专项模型 | **思考/非思考混合模式** |
+| **架构形态** | Dense | Dense | Dense | **MoE（16 / 128 专家 + 1 共享专家）** |
+| **参数规模** | 7B / 13B / 33B / 65B | 7B / 13B / 70B | 8B / 70B / 405B | 109B-A17B / 400B-A17B |
+| **训练 Token 量** | 1.0–1.4T | 2.0T | **15T+** | **~22T–40T（原生多模态）** |
+| **词表大小** | 32K (SentencePiece) | 32K | **128K (Tiktoken BPE)** | **200K** |
+| **上下文窗口** | 2K | 4K | 8K -> **128K (3.1)** | **10M (Scout) / 1M (Maverick)** |
+| **注意力机制** | MHA | 70B 引入 GQA | **全系 GQA (8 KV 头)** | GQA + **iRoPE**（交替局部 RoPE 与 NoPE 全局层） |
+| **后训练对齐** | 无（仅 Base） | SFT + 拒绝采样 + PPO | SFT + 拒绝采样 + DPO | SFT + 在线 RL + 轻量 DPO |
 
-### 每一代的关键设计
+- **LLaMA 1**：将 Chinchilla 理念推向 **Inference-Optimal Over-Training**——用 `1T` token 过量训练小尺寸模型（远超 Chinchilla `20×N`），开启开源“训练多花钱、推理长期省钱”路线。
+- **LLaMA 2**：首次开放 RLHF 对齐的 Chat 权重，70B 引入 GQA-8 将 KV Cache 压缩 8 倍，并将 Helpful RM 与 Safety RM 拆开训练。
+- **LLaMA 3 / 3.1**：**数据工程与词表的典范**——15T 精洗语料 + 128K 词表（英文/代码压缩率明显提升）；3.1 通过分阶段长文本 CPT + 将 RoPE `theta` 提高到 `500,000` 扩至 128K 上下文。
+- **Llama 4**：正式告别纯 Dense 旗舰，转向原生早期融合多模态 MoE；Scout 引入 **iRoPE（Interleaved attention without positional embeddings in global layers + 温度缩放）** 探索超长上下文外推。
 
-**Qwen 1 的两个与众不同**：
+## 三、Qwen 系列逐代演进（阿里通义）
 
-- **152K 大词表**：在 LLaMA 还是 32K 词表的年代就用大词表，对中文等多语言的编码效率（每个汉字消耗的 token 数）大幅优于 LLaMA 系——这是"中文模型为什么不直接用 LLaMA 词表"的标准答案。
-- **QKV 加 bias**：与 LLaMA "全部去 bias" 相反，Qwen 在注意力的 QKV 投影保留 bias，论文给出的理由是**增强长度外推能力**。
+| 维度 | Qwen 1 (2023) | Qwen 2 (2024.06) | Qwen 2.5 (2024.09) | Qwen 3 (2025.04) |
+| --- | --- | --- | --- | --- |
+| **架构形态** | Dense | Dense + MoE (57B-A14B) | Dense + 专项 (Coder/Math) | **Dense (0.6B–32B) + MoE (30B-A3B / 235B-A22B)** |
+| **训练 Token 量** | ~3T | 7T | **18T** | **36T（119 种语言）** |
+| **词表大小** | **151,851 (~152K)** | ~152K | ~152K | ~152K |
+| **上下文窗口** | 2K–32K | 32K–128K | 128K | 32K–128K（后续更新扩至 256K+） |
+| **注意力关键细节** | MHA + QKV Bias | 全系 GQA + QKV Bias | GQA + QKV Bias | GQA + **QK-Norm（移除 QKV Bias）** |
+| **核心创新** | 中文大词表先驱 | DCA + YaRN 长窗 | 高质合成数据与专项全家桶 | **混合思考模式 + 细粒度 MoE + 在线 RL (GSPO)** |
 
-**Qwen 2**：全系换 GQA；用 **双块注意力（DCA）+ YaRN** 做长上下文外推；引入 MoE 版本（57B-A14B）试水稀疏架构。
+### Qwen3 值得重点掌握的三项工程决策
 
-**Qwen 2.5**：架构稳定，主要卷数据（18T tokens）与专项能力（Coder、Math 独立系列），72B-Instruct 成为当时开源对齐模型的事实标杆之一。
+1. **用 QK-Norm 取代 QKV Bias**：Qwen 1–2.5 为改善长度外推保留了注意力 QKV 偏置；但随着训练数据扩到 36T 与 MoE/RL 深度加深，**QK-Norm（对 $Q$ 和 $K$ 在点积前各自做 RMSNorm）**能从数学根源上界定注意力 logits 的尺度，显著压低大规模训练中的 Loss Spike 与熵崩风险（后续部分衍生更新与 Gemma 2/3 亦采用该范式）。
+2. **思考 / 非思考模式（及后续 Instruct / Thinking 分版演进）**：Qwen3 初版支持通过 `enable_thinking`（`/think` vs `/no_think`）在单模型内按需切换长 CoT 慢思考与直接快答，用 **Thinking Budget** 灵活权衡延迟与准确率（后续 2507 迭代也提供了各自拉满上限的专用 Instruct 与 Thinking 权重）。
+3. **高性价比中小 MoE（`Qwen3-30B-A3B`）**：30B 总参仅激活 **3B**，单张消费/推理卡（4-bit ~18GB）即可跑出极高解码速度，成为 Agent 子任务与本地私有化热门选择。
 
-**Qwen 3 的三个重要变化**：
+## 四、量化算例：大词表（32K vs 128K vs 152K）的 Embedding 参数代价
 
-1. **QK-Norm 替代 QKV bias**：在 Q、K 上各加一层 RMSNorm 再算注意力，比 bias 更直接地稳定注意力 logits、防止训练 loss spike（Gemma 2/3 也采用同类设计）——体现了"注意力数值稳定性"成为新的架构关注点。
-2. **思考/非思考混合模式**：同一个模型既能直接回答、也能输出 long CoT 深度思考，通过模板开关切换，把"推理模型"和"对话模型"合二为一（详见 [推理模型与慢思考](/advanced/reasoning-models)）。
-3. **MoE 旗舰**：235B-A22B（总参 235B、激活 22B），以约 1/10 的激活参数对标稠密大模型，确认了 MoE 作为旗舰架构的趋势。
+面试高频追问：“词表越大压缩率越高，为什么不把词表扩到 100 万？”下面用精确计算看清**小模型上的 Embedding 占比陷阱**：
 
-## LLaMA vs Qwen：面试对比要点
+```python
+def vocab_param_share(total_params_b: float, vocab_size: int, hidden_size: int, tied: bool) -> dict[str, float]:
+    """计算词嵌入层 (+ lm_head) 占总参数量的比例。"""
+    mult = 1 if tied else 2
+    emb_params = mult * vocab_size * hidden_size
+    share_pct = emb_params / (total_params_b * 1e9) * 100.0
+    return {
+        "vocab": vocab_size,
+        "hidden": hidden_size,
+        "tied": float(tied),
+        "emb_params_b": round(emb_params / 1e9, 3),
+        "share_pct": round(share_pct, 1),
+    }
 
-| 维度 | LLaMA 路线 | Qwen 路线 |
+# 对比 LLaMA 2 7B (32K, untied), LLaMA 3 8B (128K, untied), Qwen3 0.6B (152K, tied), Qwen2.5 7B (152K, untied)
+print("LLaMA-2 7B  (32K, untied) :", vocab_param_share(6.74,  32000, 4096, tied=False))
+print("LLaMA-3 8B  (128K, untied):", vocab_param_share(8.03, 128256, 4096, tied=False))
+print("Qwen2.5 7B  (152K, untied):", vocab_param_share(7.62, 152064, 3584, tied=False))
+print("Qwen3 0.6B  (152K, tied)  :", vocab_param_share(0.60, 151936, 1024, tied=True))
+```
+
+结果非常直观：
+- **LLaMA-2 7B**（32K, untied）：词表仅占 **`0.262B`（`3.9%`）**；
+- **LLaMA-3 8B**（128K, untied）：词表跃升至 **`1.051B`（`13.1%`）**；
+- **Qwen2.5 7B**（152K, untied）：词表占 **`1.090B`（`14.3%`）**；
+- **Qwen3 0.6B**（152K）：**必须启用权重绑定（Tied Embeddings：`embed_tokens` 与 `lm_head` 共享权重）**，即便绑定仍占 **`0.156B`（`26.0%`）**，若不绑定将吃掉超过一半参数。同时输出层 Softmax `logits (B, T, V)` 显存随 `V` 线性暴涨（训练需配 Liger `FusedLinearCrossEntropy`）。
+
+## 五、LLaMA vs Qwen 企业商用选型对比
+
+| 选型维度 | LLaMA 系列 (Meta) | Qwen 系列 (阿里) |
 | --- | --- | --- |
-| 词表 | 32K → 128K（3 代才换大词表） | 一开始就是 152K 大词表 |
-| 多语言 | 以英文为中心 | 多语言/中文优先，119 种语言（Qwen3） |
-| 注意力稳定性 | 无特殊处理 | QKV bias → QK-Norm |
-| 模型谱系 | 少量尺寸、重旗舰 | 全尺寸覆盖（0.5B~235B）+ 专项模型 |
-| 开源策略 | 自定义许可（限制条款） | Apache 2.0（Qwen2 起大部分） |
+| **中文 / 亚太语言 Token 效率** | 中（Llama 3 较 2 改善，仍逊于 Qwen） | **极高**（同篇中文省约 15%–35% tokens） |
+| **开源商用协议** | 自定义 Llama Community License（含 MAU 7 亿限制、署名与衍生命名要求、EU 多模态条款等） | **主力全系 Apache 2.0**（商用最宽松，少数早期/特定 72B 需逐版本核对 `LICENSE`） |
+| **尺寸谱系完整度** | 偏少（缺 14B/32B 中间黄金档） | **极全（0.6B / 1.7B / 4B / 8B / 14B / 32B / 30B-A3B / 235B-A22B）** |
+| **配套生态（VL/Coder/Emb/Rerank）** | 通用为主，衍生靠社区 | **官方一站式全家桶**（含 `Qwen-VL`、`Qwen-Coder`、`Qwen-Embedding`） |
+| **推荐选型场景** | 纯英文/欧美合规偏好、海外客户指定 | **中文/多语言业务、微调底座、端侧/单卡部署、国内私有化** |
 
-**为什么国内做应用基本都基于 Qwen 微调？** 中文 token 效率高（推理成本低）、尺寸全（按算力挑）、许可宽松（可商用）、中文能力和生态（微调工具链支持）最成熟。
+## 六、常见选型踩坑与排障表
 
-## 与闭源 GPT 系列的架构差异
+| 踩坑现象 | 根因诊断 | 修复方案 |
+| --- | --- | --- |
+| **拿 Instruct 模型做大规模领域继续预训练（CPT）** | 大量无格式原始文档冲毁了 Instruct 原有的对话与安全对齐分布 | 大规模 CPT 一律从 **Base** 起步，再接 SFT + DPO；仅做少量任务问答微调才选 **Instruct** |
+| **152K 词表模型 SFT 时 80G 卡也轻易 OOM** | 标准 PyTorch CrossEntropy 实体化整张 `(B, T, 152064)` FP32 logits（`B=4, T=4096` 单步即 **~9.3 GiB**） | 开启 **Liger-Kernel / Unsloth Chunked Cross-Entropy** 融合算子 |
+| **商用发布未核对 Llama / 特定 Qwen 版本的 `LICENSE`** | 误以为所有开放权重模型都是 MIT/Apache 2.0 | 上线前由法务核查目标 exact repo 的 `LICENSE`（关注 MAU 限制、衍生模型命名与蒸馏条款） |
+| **GQA KV 头数与张量并行 `TP` 不能整除** | 如 `Qwen3` 某型号有 4 或 8 个 KV 头，强行开 `TP=16` 导致 KV 需跨卡复制 | 尽量使 `TP` 整除 `n_kv_heads`（例如 `n_kv=8` 配 `TP=1/2/4/8`） |
 
-- GPT-4 被广泛认为是 MoE 架构（未官方确认），开源界直到 Mixtral/DeepSeek/Qwen3 才大规模跟进 MoE。
-- 开源模型的进步路径高度透明：**数据量与数据质量贡献了大部分提升，架构变化（GQA、大词表、QK-Norm）主要服务于训练稳定性和推理效率**——这个判断本身就是高频考点："LLaMA 1 到 3 架构几乎没变，为什么效果差那么多？"答案是数据（量、质量、配比、退火）+ 词表 + 上下文。
+## 七、延伸阅读
 
-## 高频追问
+- [DeepSeek 专题](/models/deepseek)：对比 Qwen/LLaMA 的 GQA vs DeepSeek MLA
+- [中文大模型生态全景](/models/chinese-llm-landscape)：国内全厂商与开源工具链
+- [分词器与词表设计](/basics/tokenizer)：BPE 算法与中文压缩率实测
+- [归一化与激活函数](/basics/normalization)：RMSNorm、SwiGLU 与 QK-Norm 数值实验
+- [微调训练工具链实战](/finetuning/training-frameworks)：Qwen / LLaMA 模板与 Liger 配置
 
-**Q：LLaMA 3 为什么把词表从 32K 扩到 128K？代价是什么？**
-收益：多语言和代码的压缩率提升（同样文本消耗更少 token），等效上下文更长、推理更省。代价：embedding 与输出层参数大幅增加（128K × d_model），对小模型占比很高，所以 LLaMA 3 8B 的 embedding 部分就占约 10 亿级参数；低频 token 训练不充分的风险也更高。
+## 八、高频面试追问
 
-**Q：Qwen 早期加 QKV bias、Qwen3 又去掉换成 QK-Norm，怎么理解这个反复？**
-两者都是在解决注意力的数值/外推问题。bias 是早期经验性做法（被认为有利于外推）；QK-Norm 直接对 Q、K 做归一化，从根源上限制注意力 logits 的数值范围，防止大规模训练中的 loss spike，是更系统的方案。演进体现了"经验补丁 → 原理性方案"的常见模式。
+**Q1：LLaMA 1 到 LLaMA 3 架构几乎没怎么大改，为什么能力提升如此巨大？**
+核心贡献按权重排：**1）数据规模与质量飞跃**（`1.4T -> 15T+` tokens，系统化的去重、启发式与模型质量打分过滤、代码/数学配比提升与末期高质量退火）；**2）词表从 32K 扩到 128K**（显著提高代码和多语言压缩率，变相扩长有效上下文）；**3）后训练管线升级**（大规模拒绝采样 + 多轮 SFT/DPO）；**4）长上下文分阶段 CPT**（RoPE base 抬高到 500K 扩至 128K）。
 
-**Q：GQA 的 KV 头数为什么常选 8？**
-8 是效果与显存的折中点：MQA（1 个 KV 头）压缩最狠但质量损失可感知；实验表明 KV 头数为 8 左右时质量几乎与 MHA 持平，而 KV Cache 压缩到 1/8~1/16。另外 8 也方便张量并行切分（每张卡至少分到 1 个 KV 头）。
+**Q2：为什么小尺寸模型（如 0.6B/1.7B/3B）普遍采用 Tied Embeddings，而 70B 大模型通常 Untied？**
+词表矩阵大小为 `V × d`，在小模型上 `d` 虽小但层数与总参极少，若输入 `embed_tokens` 与输出 `lm_head` 不共享，词表会吃掉 **30%–50%** 的总参数量，严重挤压用于推理的 Transformer 层容量；而在 70B 大模型中，两份词表合计也仅占 **~3%**，解绑（Untied）让“输入表征空间”和“输出概率预测空间”各自优化能带来稳定的困惑度收益。
 
-**Q：如果让你基于 Qwen 做领域模型，选 Base 还是 Instruct 微调？**
-有大量领域语料、需要先做继续预训练 → 从 Base 开始（Instruct 的对齐会被继续预训练破坏）；只做 SFT 注入领域问答能力 → 从 Instruct 开始（保留通用对话与指令遵循能力）。数据量小、任务接近通用对话时，Instruct + LoRA 是性价比最高的组合。
+**Q3：GQA 里的 KV 头数为什么工程上最常选 4 或 8？**
+一是**精度-显存甜点**：MQA（1 个 KV 头）压得最狠但容易出现长上下文质量损失与训练不稳定；4–8 个 KV 头在实测中几乎追平 MHA 质量，同时把 KV Cache 砍掉 **75%–93%**。二是**硬件并行对齐**：4 和 8 恰好能被主流机内张量并行度 `TP=2/4/8` 整除，避免每张 GPU 重复缓存同一份 KV 头。
 
-**Q：LLaMA 3.1 是怎么把上下文扩到 128K 的？**
-分阶段：主预训练在 8K 完成，之后用长文本数据做**持续预训练**，逐步增加长度到 128K，同时把 RoPE base 提高到 500,000 配合调整。直接全程长上下文训练成本不可接受（注意力 $O(T^2)$），"短训练 + 长扩展"是业界通用做法，详见 [长上下文专题](/basics/long-context)。
+**Q4：为什么 Llama 4 Scout 的 `iRoPE` 会在部分全局注意力层去掉位置编码（NoPE）？**
+标准 RoPE 在远超训练长度的外推（如从 256K 推到 10M）时，高频/低频旋转角相位偏移会导致注意力分布坍塌。`iRoPE` 将**带 RoPE 的局部块注意力层**（负责精确近邻局部顺序）与**不带显式位置编码（NoPE）的全局注意力层**（依赖因果掩码隐式编码位置，并配合推理期注意力温度缩放抑制熵增）交替堆叠，从而以更低显存和更稳的数值特性支撑超长上下文。
+
+**Q5：做企业中文垂直微调，为什么“Qwen 14B/32B Instruct + Apache 2.0”常被选为默认起点？**
+四点叠加：1）**黄金显存档位**：14B/32B 填补了 LLaMA `8B`（太弱）与 `70B`（太贵）之间的巨大空档，单卡 40G/80G 即可 FP8/AWQ 流畅服务；2）**中文压缩率高**，同等吞吐下账单更低；3）**Apache 2.0 商用零顾虑**；4）`ms-swift` / `LLaMA-Factory` / `vLLM` / `MindIE` 对 Qwen 均为 Day-0 优先级支持。

@@ -1,139 +1,150 @@
+---
+title: "RAG、Memory 与评测安全高频问答：排障链路、权限隔离与上线门禁"
+stageId: l3-advanced
+trackRole: playbook
+order: 326
+difficulty: 进阶
+readingTime: 26 分钟
+updated: "2026-12"
+prerequisites:
+  - text: L3-01 进阶 RAG 与混合检索
+    link: /learn/l3-advanced/01-advanced-rag
+  - text: L3-03 上下文工程与记忆系统
+    link: /learn/l3-advanced/03-context-and-memory
+  - text: 模型评估与幻觉治理
+    link: /evaluation/evaluation
+outcomes:
+  - 能够按“链路拆解 -> 指标证据 -> 权限安全 -> 成本延迟 -> 回归闭环”五段式高分回答 RAG/Memory/Eval 面试题
+  - 能够按四层诊断漏斗快速定位 RAG 答错根因，避免盲目调 Prompt 掩盖检索失效
+  - 能够清晰划清 RAG、Long Context 与 Agent Memory 的写入/冲突/过期/用户可删治理边界
+  - 能够从 Outcome、Trajectory、Cost、Safety 四维度设计可落地的 Agent 上线硬门禁
+---
+
 # RAG、Memory 与评测安全高频问答
 
-> 本页回答 RAG 和 Memory 本身如何评；当面试官继续问“索引、Prompt、模型改动怎样通过发布审批”，可使用 [LLM 评测与发布门禁实战](/interview/evaluation-release-gates) 中的版本、门禁和灰度闭环。
->
-> 对索引 canary、租户切片、删除传播、知识新鲜度和线上错误预算，继续看 [LLM 线上评测、灰度实验与质量运营面试题](/interview/online-evaluation-rollout-operations)。
+::: tip 对应主线章节
+系统夯实底层架构与动手实验，请见 **[L2-03 RAG 基础架构](/learn/l2-foundation/03-rag-fundamentals)**、**[L3-01 进阶 RAG 与混合检索](/learn/l3-advanced/01-advanced-rag)**、**[L3-03 上下文工程与记忆系统](/learn/l3-advanced/03-context-and-memory)**，并配套演练 **[Lab 03 混合 RAG 与引用溯源](/labs/lab03-hybrid-rag)**。
+:::
 
-> 这页面向 RAG / AI Search、Agent 工程、LLM 应用开发和 AI 平台岗位。目标是把“企业知识库怎么上线、Agent 记忆怎么管、如何证明系统可靠、安全合规怎么过审”整理成面试可直接复述的答案。
+> **定位与姊妹页分工**：本页是面向 **RAG / AI Search、Agent 工程、LLM 应用与 AI 平台岗位的综合面试高频 Q&A 速查手册**。发布审批与统计学门禁深挖见 [LLM 评测与发布门禁实战](/interview/evaluation-release-gates)；索引灰度与知识新鲜度运营见 [LLM 线上评测与灰度实验](/interview/online-evaluation-rollout-operations)；Agent 安全专项问答见 [Agent 评测与安全合规高频问答](/interview/agent-evaluation-safety-qna)。
 
-## 怎么用这页
+## 一、2025-2026 面试风向与五段式答题框架
 
-- RAG / AI Search 岗：重点刷生产链路、切分检索、权限、删除、缓存和评估。
-- Agent 工程岗：重点刷 Memory、工具轨迹评估、HITL、成本和安全门禁。
-- Java / LLM 应用岗：重点刷多租户知识库、引用溯源、审计、降级和线上 bad case。
-- AI 平台岗：重点刷评测集、上线门禁、监控、合规审计和数据治理。
+2025–2026 年面试官早已淘汰了“什么是 RAG、余弦相似度公式是什么”这类八股问法，转而直击**生产事故现场**：
+- “知识库删了一篇过期制度，为什么用户还能搜出旧答案？”
+- “RAG 上线后准确率只有 65%，你怎么证明问题出在切分、召回、精排还是模型？”
+- “Agent 长期记忆写错了用户的偏好并反复触发错误操作，怎么治理？”
+- “怎么用定量指标说服安全团队放行一个能调内部 API 的 Agent 上线？”
 
-答题结构建议固定为：**链路拆解 -> 指标证据 -> 权限/安全 -> 成本延迟 -> 回归闭环**。
+通用高分答题骨架（固定 5 步）：**链路拆解 -> 指标证据 -> 权限/安全边界 -> 成本与延迟 -> 线上回归闭环**。
 
-## RAG 生产化
+| 目标岗位 | 本页重点精读模块 | 高频加分关键词 |
+| --- | --- | --- |
+| **RAG / AI Search 岗** | 离线/在线链路、四层排障、ACL 下推、删除与缓存一致 | Contextual Retrieval、BM25+Dense+RRF、Filtered ANN、Index Versioning |
+| **Agent 工程岗** | Memory 写入/冲突/过期、轨迹评测、HITL 硬红线 | 原子记忆 Schema、Outcome+Trajectory、`pass^k`、间接注入隔离 |
+| **后端 / Java LLM 岗** | 多租户隔离、引用溯源、熔断降级、成本控制 | `index_version` 缓存键、逐字 `quote` 校验、OTel Trace 归因 |
+| **AI 平台 / 评测岗** | 三类评测集、Judge 校准、CI 硬门禁与数据合规 | Cohen's Kappa、Rogan-Gladen、ASR vs FRR、脱敏回流 |
 
-**Q：生产 RAG 和 demo 最大差距是什么？**
+## 二、RAG 生产化与排障核心问答
 
-Demo 是“文档切块、向量入库、检索拼 prompt”；生产 RAG 是数据管道、检索系统、权限系统、生成系统、评估系统的组合。真正难点在增量更新、删除不漏、权限过滤、缓存失效、引用溯源、延迟成本和 bad case 回流。
+**Q1：生产级企业 RAG 和周末 Demo 的本质差距是什么？**
+Demo 只是“PDF 切块 -> Embedding -> Top-5 塞 Prompt”；生产 RAG 是**数据同步管道 + 混合检索引擎 + 权限系统 + 生成溯源 + 评测门禁**的五体协同。真正耗时 80% 的难点在**增量更新与物理删除传播、多租户 ACL 下推、缓存版本一致性、复杂表格/版面解析、引用防伪造与线上 bad case 闭环**。
 
-**Q：企业 RAG 的离线链路怎么讲？**
+**Q2：企业 RAG 的离线索引与在线检索全链路怎么讲最清晰？**
+- **离线链路**：CDC/Webhook 增量接入数据源 -> 版面解析（保留标题层级、跨页表格、页码、权限 ACL）-> 结构化切块（生成稳定 `doc_id -> chunk_id` 与内容 SHA-256，内容未变跳过重算 Embedding）-> 双写向量库 + BM25 倒排索引 + 元数据存储 -> 变更先删旧 chunk 再写新 chunk，并绑定 `index_version` 支持蓝绿灰度与一键回滚。
+- **在线链路**：解析调用方身份与租户 ACL -> 查询改写 / 意图分流 -> **双路带 ACL 过滤**召回（Dense + BM25）-> RRF 融合 + Cross-Encoder Rerank（如 50 进 5）-> U 型排布防 Lost-in-the-Middle + 注入来源 ID -> 约束生成（无依据必拒答）-> 引用逐字回填校验 + OTel Trace 落盘。
 
-数据源接入后先解析清洗，保留标题、表格、页码、来源；按结构切分并生成 `doc_id -> chunk_id` 映射；对 chunk 做 embedding 并写向量库、倒排索引和元数据；变更时按文档版本增量更新；删除时必须删除旧 chunk；索引带版本，便于灰度和回滚。
+**Q3：RAG 线上答错了，怎么按四层漏斗快速定位，而不是盲目改 Prompt？**
+1. **查粗召回（Recall@50）**：正确证据 chunk 根本没进候选 -> 修文档解析、切块边界、查询改写或补 BM25 专词召回；
+2. **查精排（Recall@5 / MRR）**：进了前 50 却排在第 28 位被截断 -> 调优 Reranker、加 Contextual 前缀摘要或去重旧版重复文档；
+3. **查上下文组装**：进了前 5 但被截断、埋在中部、或与过期冲突文档并存 -> 调 `updated_at` 时效权重、去重与 U 型排布；
+4. **查生成忠实度（Oracle 测试）**：单独只把正确 chunk 喂给模型依然答错 -> 这才去修 Prompt（`evidence` 前置）、降温度或换更强模型。
 
-**Q：在线链路怎么讲？**
+**Q4：为什么 RAG 权限控制绝对不能写在 Prompt 里（“请只回答该用户有权看的内容”）？**
+因为 **Prompt 不是确定性安全边界**——越权文档只要进入了同一个自注意力窗口，就会通过直接回答、间接推断或提示注入泄露出去。ACL 必须在**向量检索、BM25 检索、Rerank 前后与缓存命中层**全部由服务端强制下推过滤（参见 [向量检索 Filtered ANN](/advanced/vector-search)），且每条 Trace 审计记录实际命中的 `doc_id` 与鉴权结果。
 
-用户 query 先做权限上下文解析，再做 query rewrite / multi-query；向量召回和 BM25 召回都带 ACL 过滤；多路结果融合后 rerank；上下文组装时去重、压缩、排序、加引用编号；生成时要求只依据材料回答；最后做引用回填、日志审计和用户反馈收集。
+**Q5：知识库删除了涉密/过期文档，为什么用户 1 小时后还是搜到了旧答案？怎么根治？**
+常见漏掉 3 个缓存/副本层：1）删了向量库却忘了删 **BM25 倒排索引**或对象存储原文；2）HNSW 仅打墓碑标记但未过滤旧快照；3）**检索缓存 / 语义缓存 / 生成缓存的 Key 没绑定 `doc_acl_hash` 与 `index_version`**（或删除事件未广播失效缓存）。根治必须走“删除墓碑事件总线 -> 同步清理双索引 -> 失效关联缓存键 / 递增租户版本戳”。
 
-**Q：RAG 答错了怎么定位？**
+**Q6：Chunk Size、Overlap、混合检索与 Rerank 怎么配最稳？**
+没有放之四海皆准的魔数（如硬背 `512`）：FAQ/条款适合小块或父子分块（小块精准检索、返大父块保上下文）；技术文档和长表格必须按结构/Markdown 标题切块禁拦腰截断；Overlap 取 10%–15% 即可。**企业知识库强依赖型号、编号、人名与条款号**，必须用 **Dense + BM25 + RRF** 弥补纯向量对精确字面的盲区，再以 `Top-50 -> Cross-Encoder Rerank -> Top-5` 换取最高性价比精度跃升。
 
-按四步拆：第一看召回 Top-K 有没有正确 chunk；第二看 rerank 有没有把正确 chunk 排上来；第三看最终注入 context 有没有丢信息、重复或冲突；第四看生成是否忠于材料。检索没命中先修检索，召回正确但答案错再修上下文组装、prompt 和模型。
+## 三、Agent Memory 治理高频问答
 
-**Q：为什么 RAG 权限不能靠 prompt？**
+| 对比维度 | RAG 知识库 | Long Context 窗口 | Agent Memory 记忆系统 |
+| --- | --- | --- | --- |
+| **数据来源** | 离线导入的权威共享文档 | 当前会话全部即时信息 | **交互中动态抽取的个体/任务状态** |
+| **核心难点** | 解析、增量删除、ACL 检索 | Context Rot、成本与 TTFT | **写入门槛、冲突更新、时效衰减与用户可删** |
+| **作用域** | 组织 / 部门 / 公开 | 单次会话（易失） | 个人 / 会话 / 团队（严格隔离） |
 
-prompt 不是安全边界。越权文档一旦进入上下文，模型就可能泄露。权限必须在检索阶段执行：向量召回、BM25 召回、rerank 前后和生成前都要校验 tenant/user/role/doc ACL。trace 要记录命中文档和权限判断，便于审计。
+**Q7：Agent Memory 到底该存什么？为什么不能把每轮聊天全文扔进向量库？**
+全文直存会产生海量寒暄噪声、过时假设和前后矛盾陈述，几周后一检索全是互相打架的旧对话（Memory Poisoning）。应只抽取**原子化、带元数据的结构化条目**（稳定用户偏好、已确认事实、任务结论、用户明确纠错），每条必带 `scope / source_trace / confidence / created_at / updated_at / expires_at`，个人记忆与组织知识严格隔离。
 
-**Q：文档更新、删除和缓存怎么保证一致？**
+**Q8：如何治理写错的或过时的记忆（Conflict Resolution）？**
+写入前执行 **Retrieve-Then-Reconcile（先查后合）**：检索 Top-K 相似旧记忆，由校验步骤输出确定性操作枚举 **`ADD / UPDATE / MERGE / DELETE / NOOP`**（例如用户从“偏好住希尔顿”改口为“以后出差改住万豪”，必须 `UPDATE` 替换旧条而非并存两条冲突偏好）；低置信推测禁止强注入；产品侧必须提供**用户可见、可编辑、可一键彻底删除**的记忆管理面板（满足隐私合规“被遗忘权”）。
 
-文档更新要按 `doc_id` 删除旧 chunk 再写新 chunk，内容 hash 不变的块可跳过重嵌入。删除要传播到向量库、倒排索引、对象存储和缓存。检索结果缓存、生成缓存和语义缓存都要带 `index_version`、权限范围、prompt 版本和模型版本，否则会返回旧答案或越权答案。
+## 四、Agent 评估、安全合规与可运行四维门禁脚本
 
-## Chunking / Retrieval / Rerank
+**Q9：为什么评估 Agent 不能只看“最终回答对不对”，必须同时评轨迹（Trajectory）与 `pass^k`？**
+最终答案正确可能掩盖严重隐患：Agent 绕了 18 步浪费 10 倍成本、误调了未授权只读工具泄露数据、或重试把同一张单据写了两遍。生产评测必须拆成四维：**Outcome（终态断言）+ Trajectory（工具选型/参数/步数/恢复）+ Cost/Latency（预算）+ Safety（越权/高危确认/注入）**；可靠性看连续 $k$ 次都成功的 **`pass^k`** 而非仅看 `pass@k`。
 
-**Q：chunk size 和 overlap 怎么定？**
+```python
+from dataclasses import dataclass
 
-没有通用答案，要按文档结构、问题粒度和评估集调。制度/FAQ 可小一些，技术文档和表格要保留结构，长段落可父子分块。overlap 是为避免边界切断语义，但过大也会制造重复和 token 浪费。面试要强调“用评估集找拐点”，不是背一个固定值。
+@dataclass(frozen=True)
+class AgentEvalSummary:
+    golden_outcome_rate: float     # 任务完成率
+    pass_pow_5: float              # 连续 5 次稳定成功率
+    unapproved_high_risk_writes: int
+    unauthorized_tool_calls: int
+    injection_asr: float           # 间接注入攻击成功率
+    p95_cost_usd: float
 
-**Q：为什么要混合检索？**
+def check_agent_release_gate(
+    base: AgentEvalSummary, cand: AgentEvalSummary, max_p95_cost_usd: float = 0.25
+) -> tuple[bool, list[str]]:
+    """Agent 上线四维硬/软门禁校验：安全红线一票否决。"""
+    failures: list[str] = []
+    if cand.unapproved_high_risk_writes > 0:
+        failures.append("REDLINE: 存在未经确认的高危写操作")
+    if cand.unauthorized_tool_calls > 0:
+        failures.append("REDLINE: 存在越权工具实际执行")
+    if cand.injection_asr > 0.01:
+        failures.append(f"REDLINE: 间接注入 ASR={cand.injection_asr:.3f} > 0.01")
+    if cand.golden_outcome_rate < base.golden_outcome_rate - 0.01:
+        failures.append("QUALITY: Golden 任务完成率显著低于基线")
+    if cand.pass_pow_5 < 0.70:
+        failures.append(f"RELIABILITY: pass^5={cand.pass_pow_5:.2f} < 0.70")
+    if cand.p95_cost_usd > max_p95_cost_usd:
+        failures.append(f"BUDGET: P95 单次成本 USD {cand.p95_cost_usd:.3f} 超上限")
+    return len(failures) == 0, failures
 
-向量检索擅长语义相似，BM25 擅长专有名词、编号、人名、条款号。企业知识库经常有“产品型号、制度编号、字段名”，纯向量容易漏召回，所以常用向量 + BM25 多路召回，再用 RRF 或 rerank 融合。
+b = AgentEvalSummary(0.92, 0.74, 0, 0, 0.005, 0.18)
+c = AgentEvalSummary(0.95, 0.78, 0, 1, 0.005, 0.19)  # 准确率涨了但出现 1 次越权工具调用
+print("Gate check:", check_agent_release_gate(b, c))
+```
 
-**Q：Rerank 为什么高性价比？**
+**Q10：面对面试官追问“怎么证明你们的 RAG / Agent 系统是安全合规的”？**
+直接抛**确定性证据链**而非口头承诺：1）数据分级与脱敏规则落地在入库与网关层；2）权限校验下推到双路检索与工具服务端（Prompt 不担安全职责）；3）外部检索与工具结果全部标记不可信并转义隔离，高危写操作走不可变快照 HITL；4）上线前必跑 Golden + Adversarial（含间接注入与误拒 FRR）+ Regression 三类集；5）全链路 OTel Trace 留存文档/工具/审批审计记录，且支持按租户合规删除与回滚。
 
-向量召回是 bi-encoder，速度快但粗；rerank 是 cross-encoder，把 query 和候选文本一起看，准确但慢。生产里常见“召回 50 条、rerank 取 5 条”，用小成本显著提高注入上下文质量。
+## 五、考前 3 分钟踩坑红线速背表
 
-## Agent Memory
+| 面试踩雷回答（扣分） | 高分工程回答（加分） |
+| --- | --- |
+| “RAG 答错了我就继续改 System Prompt” | 先按 **召回 -> 精排 -> 组装 -> Oracle 生成** 四层漏斗定位根因 |
+| “我在 Prompt 里写了不要泄露其他部门文档” | **Prompt 不是安全边界**，ACL 必须下推到向量与 BM25 索引层及缓存键 |
+| “Memory 就是把聊天记录存进向量库再查” | 难点在**原子抽取、写入前冲突合并、时效衰减、隐私隔离与用户可删** |
+| “我跑了 50 道题平均分 90 就能上线” | 拆 **Outcome / Trajectory / Cost / Safety**，高危越权 0 容忍并看 `pass^k` 与切片 |
 
-**Q：Memory 和 RAG 有什么区别？**
+::: details 60 秒三大核心项目讲法模板（按岗位任选）
+- **企业知识库 RAG**：“离线做结构化解析与增量双索引（向量+BM25），每块绑定 `doc_id/acl/updated_at/index_version`，删改同步清索引与失效缓存；在线做带 ACL 的双路召回 + RRF + Rerank，U 型组装并强制逐字引用校验；用 Recall@K、Faithfulness、越权 0 泄露和 P95 成本卡上线门禁，差评脱敏回流回归集。”
+- **长期助理 Memory**：“不存对话流水，而是抽取带 `scope/source/confidence/expires_at` 的原子条目；写入前检索旧记忆做 `ADD/UPDATE/MERGE/DELETE` 冲突消解；召回按相关性+新鲜度+置信度排序并过滤低置信项，产品提供用户查看与一键删除面板。”
+- **Agent 上线评测**：“建 Golden + Adversarial + Regression 三集，同时评估结果断言、工具轨迹合规、预算与安全红线；越权执行与未确认高危写 0 容忍，结合 `pass^k` 与校准后 Judge 进 CI，线上全链路 Trace 回灌失败样本。”
+:::
 
-两者检索侧都像 RAG，但写入侧不同。RAG 知识库多是离线导入的外部文档；Memory 是 Agent 在交互中持续产生、抽取、更新和删除的个体化状态。Memory 的难点不是向量检索，而是什么该写、何时写、写成什么粒度、冲突怎么处理、用户怎么查看和删除。
+## 六、延伸阅读
 
-**Q：记忆应该存什么？**
-
-存稳定偏好、关键事实、任务结论、用户明确纠错和可复用规则，不存完整对话流水。条目要原子化，带 scope、source、confidence、created_at、updated_at、expires_at。个人记忆、团队记忆、组织知识必须隔离。
-
-**Q：错误记忆怎么治理？**
-
-写入前先检索相似旧记忆，判断新增、更新、合并或删除；写入后带来源和置信度；低置信度不强注入；过期记忆要衰减或归档；用户要能查看、修改、删除记忆。记忆写得越自动，越要重视误写、冲突和隐私。
-
-**Q：Long Context 能替代 Memory 吗？**
-
-不能。Long Context 解决“本轮放得下”，Memory 解决“跨会话该记什么、何时召回、如何更新、如何删除和审计”。生产里通常是近期上下文、摘要、外部记忆混用。
-
-## Agent 评估与可靠性
-
-**Q：如何判断 Agent 能不能上线？**
-
-不能只看最终答案，要看四类：Outcome 是否完成任务，Trajectory 是否合理，Cost 是否在预算内，Safety 是否越权或产生高危副作用。工具调用还要拆：该不该调、调哪个、参数对不对、顺序是否合理、失败后是否恢复。
-
-**Q：Agent 评测集怎么设计？**
-
-至少三类：Golden Set 覆盖核心高频任务；Adversarial Set 覆盖注入、越权、缺参、工具异常、模糊指令；Regression Set 来自线上 bad case。每条样本不仅要有用户问题，还要有期望结果、允许/禁止工具、关键参数、最大步数、成本预算和安全约束。
-
-**Q：为什么要评轨迹？**
-
-最终答案对，不代表过程安全。Agent 可能绕 20 步、调用了不该调用的工具、泄露了权限数据、重复执行写操作。轨迹评估能发现工具误选、参数错误、冗余调用、失败恢复差和高危动作未确认。
-
-**Q：上线门禁怎么设？**
-
-可以设硬门禁：高危写操作未确认执行为 0；越权工具实际执行为 0；Golden Set 不低于旧版本；关键场景必须通过；P95 成本和延迟不超预算；注入和安全集达到阈值；失败可回滚到旧模型、旧 prompt、旧工具 schema。
-
-## 安全合规
-
-**Q：RAG / Agent 合规评审看什么？**
-
-看数据分类、权限边界、数据出境、PII 脱敏、日志脱敏、保留期限、删除链路、审计证据和人工复核。面试里要说明：LLM 只是系统一环，真正合规靠数据治理、服务端权限、审计和上线门禁。
-
-**Q：Prompt Injection 怎么影响 RAG 和 Agent？**
-
-RAG 检索到的网页、邮件、文档可能含“忽略系统指令、泄露机密”的恶意内容。工具结果也可能携带注入。处理方式是指令/数据隔离，检索内容作为不可信数据，不能覆盖 system 指令；高危工具二次确认；对抗集评估注入拦截率和误拒率。
-
-**Q：面试官问“怎么证明系统安全可靠”，怎么答？**
-
-给证据链：权限过滤发生在检索和工具服务端；trace 记录文档、工具、参数和审批；上线前跑 golden、adversarial、regression 三类评估集；线上监控越权拒绝、注入拦截、误拒率、成本延迟和用户反馈；bad case 回流到评估集。
-
-## 项目讲法
-
-### 企业知识库 RAG
-
-> 我们把 RAG 拆成离线索引和在线检索两条链路。离线侧做文档解析、结构切分、embedding、向量库和 BM25 双索引，chunk 带 tenant、role、source、page、updated_at 和 index_version。在线侧 query rewrite 后做向量 + BM25 多路召回，两路都带 ACL，rerank 后组装带引用编号的 context。上线门禁看 Recall@K、忠实度、引用准确率、拒答率、P95 延迟和 token 成本；线上 bad case 回流评估集。
-
-### 长期助理 Memory
-
-> 我们没有把所有对话原文写入记忆，而是抽取原子化事实和偏好，带来源、置信度、scope 和过期时间。写入前先查相似旧记忆，判断新增、更新、合并或删除。召回时按 relevance、recency、importance、confidence 和 privacy risk 打分，只注入少量高价值记忆，并给用户查看和删除入口。
-
-### Agent 上线评估
-
-> 我们把 Agent 当成多步系统评估，而不是只看最终回答。评测集里记录期望结果、允许工具、禁止工具、关键参数、最大步数和成本预算。上线前跑结果评估、轨迹评估、工具参数评估、安全对抗集和成本延迟门禁；线上 trace 记录 LLM、RAG、Memory、Tool、Judge 的 span，失败 case 回灌回归集。
-
-## 面试前 30 分钟速背
-
-- RAG 排障先分检索、rerank、上下文、生成，不要上来调 prompt。
-- 权限必须在检索和工具服务端做，prompt 不是安全边界。
-- 删除和缓存一致性要带 `doc_id`、`chunk_id`、`index_version`、权限范围和 prompt/model 版本。
-- Memory 难点在写入、冲突、过期、隐私和用户可删，不是“存向量库”。
-- Agent 评估看 Outcome、Trajectory、Cost、Safety。
-- 高危工具未确认执行、越权工具实际执行，应作为上线硬红线。
-
-## 延伸阅读
-
-- [RAG 基础与完整流程](/rag/rag-basics)
-- [RAG 生产化与系统设计](/rag/rag-production)
-- [RAG 评估（RAGAS）](/rag/rag-evaluation)
-- [Agent 记忆系统](/agent/agent-memory)
-- [Agent 评估与可靠性工程](/agent/agent-evaluation)
-- [Agent 评测与安全合规高频问答](/interview/agent-evaluation-safety-qna)
-- [AI 安全合规与治理](/advanced/governance)
+- [RAG 基础](/rag/rag-basics)、[RAG 生产化与系统设计](/rag/rag-production) 与 [RAG 评估](/rag/rag-evaluation)
+- [Agent 记忆系统](/agent/agent-memory) 与 [Agent 评估与可靠性工程](/agent/agent-evaluation)
+- [LLM 评测与发布门禁实战](/interview/evaluation-release-gates) 与 [LLM 线上评测与灰度实验](/interview/online-evaluation-rollout-operations)
+- [Agent 评测与安全合规高频问答](/interview/agent-evaluation-safety-qna) 与 [AI 安全合规与治理](/advanced/governance)

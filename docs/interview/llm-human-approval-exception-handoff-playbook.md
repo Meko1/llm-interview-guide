@@ -1,166 +1,179 @@
-# LLM 人工审批与异常接管设计：把模型建议变成可控业务动作
+---
+title: "LLM 人工审批与异常接管手册：不可变快照、TOCTOU 防护与状态机"
+stageId: l4-mastery
+trackRole: playbook
+order: 318
+difficulty: 进阶
+readingTime: 25 分钟
+updated: "2026-12"
+prerequisites:
+  - text: L4-03 大模型与 Agent 安全治理
+    link: /learn/l4-mastery/03-security-owasp-governance
+  - text: Agent 沙箱执行边界手册
+    link: /interview/agent-sandbox-execution-boundaries-playbook
+  - text: 持久化 Agent 工作流
+    link: /agent/durable-agent-workflows
+outcomes:
+  - 能够将模型“非确定性建议”与系统“真实业务动作”严格隔离，建立独立策略引擎信任边界
+  - 能够按 R0-R3 风险分级设计审批路由、Maker-Checker 职责分离与差异化超时策略
+  - 能够用不可变参数快照 SHA-256 哈希 + 乐观锁 CAS 状态机彻底杜绝 TOCTOU 审批篡改漏洞
+  - 能够处理“批准带修改”、批准后执行超时对账（幂等键 + Saga 补偿）与人工改写数据回流
+---
 
-企业里的 LLM 常常不是“回答一段文字”这么简单：它会拟写客服补偿方案、生成授信材料摘要、给出工单处置建议、规划采购动作，甚至准备调用写操作工具。高风险场景中，模型输出必须先经过策略与人工审批，才能成为真正的业务动作。
+# LLM 人工审批与异常接管设计（HITL）
 
-这不是在流程末尾加一个“确认按钮”。一个可上线的人机协作系统需要定义什么必须审批、审批人看到什么上下文、模型/人工/工具并发时如何保持一致、超时如何升级、人工改写如何回流评测。本页聚焦业务审批和异常接管；工具权限与沙箱见 [Agent 沙箱、执行准入与逃逸处置](/interview/agent-sandbox-execution-boundaries-playbook)，数据出境与审计见 [企业 AI 治理与审计系统设计](/interview/enterprise-ai-governance-audit-system-design)。
+::: tip 对应主线章节
+从安全边界与持久化暂停/恢复视角联动学习人机协同，请见 **[L4-03 大模型与 Agent 安全治理](/learn/l4-mastery/03-security-owasp-governance)** 与 **[持久化 Agent 工作流](/agent/durable-agent-workflows)**。
+:::
 
-## 一、先区分“建议”和“动作”
+> **定位与姊妹页分工**：本手册聚焦 **企业高风险业务动作的 Human-in-the-Loop（HITL）审批控制面、TOCTOU 防护、异常处理队列与面试系统设计**。底层容器/网络沙箱与逃逸处置见 [Agent 沙箱执行边界手册](/interview/agent-sandbox-execution-boundaries-playbook)；组织审计控制面见 [企业 AI 治理与审计系统设计](/interview/enterprise-ai-governance-audit-system-design)；多供应商切换防重放见 [多供应商故障切换手册](/interview/llm-multi-provider-failover-playbook)。
 
-模型可以生成：
+## 一、2025-2026 现状校准：为什么不是“加一个确认弹窗”
+
+当企业 Agent 从“只读问答”跨入“退单补偿、授信初审、改库发版、对外发信”后，把 `approved = true` 当布尔开关是最常见的线上事故源。2025–2026 年生产级 HITL 遵循三条铁律：
+
+1. **严格隔离“建议（Proposal）”与“动作（Action）”**：模型永远只输出结构化候选计划，**不能直接持有高危写凭证**；独立确定性策略引擎（OPA / Cedar / 业务规则引擎）判定是否自动放行或进入审批，执行器在验签通过后才以服务身份执行。
+2. **禁止以模型 Token 置信度代替风险策略**：对齐后的 LLM 普遍存在校准偏差（过度自信），`max_prob = 0.96` 不能证明金额、权限、法域或客户 SLA 合规。
+3. **防止审批疲劳（Approval Fatigue）**：如果连 R0 只读查询都弹窗，审批人 10 分钟后就会变成“无脑点通过的橡皮图章”。必须**按风险分级把专家注意力集中在最关键的 5%–15% 边界动作上**。
+
+## 二、R0–R3 风险分级与超时策略矩阵
+
+| 风险层级 | 典型动作示例 | 默认执行策略 | 职责分离 (SoD) | 超时 (Deadline) 行为 | 典型 SLA |
+| --- | --- | --- | --- | --- | ---: |
+| **R0 只读低风险** | 查 FAQ、拉订单详情、生成摘要草稿 | 自动执行 + 异步抽检 | 无需 | 自动重试或报错 | < 5 s |
+| **R1 可逆低金额** | 创建内部工单草稿、发小额券（<= USD 10） | 策略校验自动执行 / 事后抽审 | 无需 | 降级为草稿留存 | < 30 s |
+| **R2 中风险有影响** | 大额补偿、批量改工单、合入业务 PR | 指定角色单人审批 | 建议发起/审批分离 | **按值班表升级备选人，达上限拒绝** | 15–120 min |
+| **R3 高风险不可逆** | 资金转账、删库、对外发正式合同、改权限 | **双人复核 (Maker-Checker) + 二次认证** | **强制禁止自批** | **默认过期拒绝（绝不自动放行）** | 1–24 h |
+
+## 三、不可变审批快照与原子状态机（杜绝 TOCTOU）
+
+**TOCTOU（Time-of-Check to Time-of-Use）漏洞**：审批人 10:00 看到并批准了 `compensate(order=101, amount=50)`；10:02 模型因重试或注入把参数改成了 `amount=5000`，如果执行器只检查 `if ticket.approved == True`，就会按 `5000` 真实打款。
+
+**根治方案**：持久化不可变 `action_revision` 快照并计算 **Canonical JSON SHA-256 哈希**，执行器在真正调用外部写 API 前重新校验 `(status == approved, payload_sha256, not expired, cas_version)`：
 
 ```text
-建议：向客户提供 100 元补偿，并更新订单状态为 resolved。
-动作：调用 compensate(order_id, 100) + update_ticket(ticket_id, resolved)
+draft ──▶ policy_checked ──▶ pending_approval ──(approve)──▶ approved ──(CAS claim)──▶ executing ──▶ succeeded
+                                   │                            │                           ├──▶ failed_retryable
+                                   ├──(reject)──▶ rejected      ├──(ttl)────▶ expired       └──▶ unknown_reconcile
+                                   └──(patch)───▶ new_revision  └──(revoke)─▶ revoked
+                                                  (重新走 policy_checked 与审批)
 ```
 
-前者是非确定性文本/结构化建议，后者会修改真实世界。系统的信任边界应放在两者之间：模型只能提出**计划**，策略引擎决定是否允许、是否需要审批，执行器在批准后才以服务身份执行。
+### 人工接管的 5 种结构化 Outcome
 
-“模型置信度高就自动执行”通常不是充分条件。LLM 的 token 概率不等同于业务正确性，更不能替代权限、金额、合规、客户等级和数据敏感度等规则。
-
-## 二、风险分级决定是否进入人工环节
-
-可将每个拟执行动作计算成风险标签，而非只做一个二元开关：
-
-| 风险层级 | 例子 | 默认处理 |
+| Decision | 含义 | 版本与权限要求 |
 | --- | --- | --- |
-| R0 只读低风险 | 查询公开 FAQ、生成摘要草稿 | 自动完成，抽样复核 |
-| R1 可逆低金额 | 创建草稿、推荐回复、低金额优惠 | 策略校验后自动或事后抽检 |
-| R2 有业务影响 | 发券、修改工单、批量更新 | 指定角色审批或双人复核 |
-| R3 高风险不可逆 | 转账、授信决定、删除数据、对外发布 | 强制人工批准、二次认证、完整审计 |
+| `approved` | 原样批准当前快照 | 绑定 `approval_id + rev + sha256 + ttl` |
+| `approved_with_changes` | 人工修改部分字段（如金额从 `100` 改为 `50`）后批准 | **生成新 `revision` + 重新跑策略引擎 + 校验审批人对新金额的权限** |
+| `rejected` | 明确驳回并附 `reason_code` | 终态，不可被迟到 worker 覆写 |
+| `reassigned` | 转派给法务/风控/更高级主管队列 | 保留完整流转审计链 |
+| `regenerate_requested` | 退回模型补充证据或按批注重写 | 回到 `draft`，旧快照作废 |
 
-风险函数可综合 `action_type`、金额、目标对象、数据等级、模型/提示版本、检索证据、租户策略和异常信号。规则应由业务和合规共同维护，不能隐藏在 prompt 里。模型可以帮助解释风险，不能拥有最终策略解释权。
+## 四、可运行状态机与 TOCTOU 防护校验器（纯 Python）
 
-## 三、审批请求必须是不可变快照
+```python
+from dataclasses import dataclass
+import hashlib
+import json
+import time
 
-审批人不能只看到“模型说可以”。一个审批卡至少要包含：
+def canonical_hash(tool: str, args: dict, schema_ver: str) -> str:
+    body = json.dumps({"tool": tool, "args": args, "schema_ver": schema_ver}, sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(body.encode("utf-8")).hexdigest()
 
-```text
-approval_id / action_id / request_id / trace_id
-actor 与租户、目标资源、拟执行的结构化参数
-策略命中与风险等级、授权范围、金额/影响面
-模型、prompt、工具 schema、检索证据和版本号
-生成时间、有效期、审批状态与可选的替代方案
+@dataclass
+class ActionRecord:
+    action_id: str
+    revision: int
+    proposer_id: str
+    risk_tier: str            # "R0" | "R1" | "R2" | "R3"
+    tool: str
+    args: dict
+    schema_ver: str
+    payload_sha256: str
+    status: str               # pending_approval | approved | executing | succeeded | rejected | expired
+    expires_at: float
+    approver_id: str | None = None
+    idempotency_key: str = ""
+
+def approve_action(rec: ActionRecord, approver_id: str, now: float) -> tuple[bool, str]:
+    """服务端强校验 Maker-Checker、状态合法性与过期时间。"""
+    if rec.status != "pending_approval":
+        return False, f"INVALID_STATE: {rec.status}"
+    if now > rec.expires_at:
+        rec.status = "expired"
+        return False, "EXPIRED: 高风险动作过期自动拒绝"
+    if rec.risk_tier in {"R2", "R3"} and approver_id == rec.proposer_id:
+        return False, "SOD_VIOLATION: 禁止发起人自审高风险动作"
+    rec.status = "approved"
+    rec.approver_id = approver_id
+    rec.idempotency_key = f"{rec.action_id}:rev{rec.revision}:{rec.payload_sha256[:12]}"
+    return True, f"APPROVED (idem={rec.idempotency_key})"
+
+def claim_for_execution(rec: ActionRecord, runtime_args: dict, expected_rev: int, now: float) -> tuple[bool, str]:
+    """执行前 CAS 领取 + TOCTOU 参数哈希核对。"""
+    if rec.revision != expected_rev or rec.status != "approved":
+        return False, "CAS_CONFLICT_OR_NOT_APPROVED"
+    if now > rec.expires_at:
+        rec.status = "expired"
+        return False, "APPROVAL_EXPIRED_BEFORE_EXEC"
+    live_hash = canonical_hash(rec.tool, runtime_args, rec.schema_ver)
+    if live_hash != rec.payload_sha256:
+        return False, "TOCTOU_BLOCKED: 运行时参数哈希与审批快照不一致"
+    rec.status = "executing"
+    return True, f"CLAIMED (idem={rec.idempotency_key})"
+
+t0 = time.time()
+orig_args = {"order_id": "ORD-101", "amount_cents": 5000}
+act = ActionRecord("act_9", 1, "user_alice", "R3", "refund", orig_args, "v2",
+                   canonical_hash("refund", orig_args, "v2"), "pending_approval", t0 + 3600)
+print("Self-approve:", approve_action(act, "user_alice", t0 + 10))
+print("Peer-approve:", approve_action(act, "mgr_bob", t0 + 20))
+print("Tampered exec:", claim_for_execution(act, {"order_id": "ORD-101", "amount_cents": 500000}, 1, t0 + 30))
+print("Clean exec   :", claim_for_execution(act, orig_args, 1, t0 + 35))
 ```
 
-创建审批时应持久化不可变快照及其 hash。执行前再次校验审批绑定的参数是否仍一致；若模型重新规划、用户修改订单、工具 schema 变更或证据过期，应使旧审批失效并重新发起。否则会出现“审批了 A，实际执行 B”的 TOCTOU（check-to-use）漏洞。
+## 五、核心可观测指标与常见事故排障表
 
-## 四、状态机比“approved=true”可靠
+| 监控指标 | 健康信号 / 关注目标 | 异常意味着什么 |
+| --- | --- | --- |
+| **Approval / Modify / Reject Rate** | 持续跟踪各场景周趋势 | `modify_rate > 40%` 说明 Prompt/检索/Schema 差；`approval_rate = 99.9%` 警惕**审批疲劳或分级过严** |
+| **Pending Age P95 / SLA Breach** | 低于各 Tier 目标 SLA | 队列积压、缺少值班升级或 R1 误标成 R2 |
+| **Unknown-Outcome Reconcile Rate** | 趋近 `0%` | 下游写 API 超时频发，需查幂等对账与超时阈值 |
+| **TOCTOU / Expired Reject Count** | 偶发正常，突增告警 | 上游订单高频变更或疑似参数篡改/注入尝试 |
 
-```text
-draft -> policy_checked -> pending_approval -> approved -> executing -> succeeded
-                                  |                 |             -> failed
-                                  v                 v
-                               rejected          expired / revoked
-```
+| 生产事故 | 根因诊断 | 修复与防护措施 |
+| --- | --- | --- |
+| **审批通过后下游 API 超时，Worker 自动重试导致重复打款 2 次** | 写接口未传业务幂等键，且对“超时（结果未知）”盲目重试 | 用 `action_id:rev:hash` 映射外部 **`Idempotency-Key`**；超时先调查询/对账接口，不可直接重放 |
+| **管理员账号“全能自审”，内部风控审计直接不通过** | 权限仅靠前端隐藏按钮，服务端未校验 Maker-Checker 与租户边界 | 服务端强制 RBAC/ABAC + **`approver_id != proposer_id`** + R3 二次 MFA 鉴权 |
+| **人工把退款从 50 改成 5000 后绕过风控直接打款** | `approved_with_changes` 未重新触发策略引擎与额度审批 | 任何人工 patch 必须生成 **`rev+1` 重跑风险分级与额度鉴权** |
+| **多步骤动作第 2 步失败，让 LLM 自己决定怎么“撤回”把数据改乱** | 把补偿逻辑交给非确定性模型 | 补偿/回滚必须是**确定性 Saga 编排**（预设补偿函数 + 人工异常队列），模型无权自由编造回滚 |
+| **把全部人工审批记录直接灌进 SFT 训练导致隐私泄漏与偏差** | 未脱敏、未授权、混入审批人随意草率操作噪声 | 先用于**离线评测集与规则调优**；入训前必经 PII 脱敏、合规授权与双人质量复核 |
 
-状态迁移必须原子化并记录操作者、时间和原因。审批与执行并发时采用 compare-and-set 或乐观版本号：只有 `approved` 且版本一致的动作可被执行器领取；撤销、过期和拒绝不可被迟到的 worker 覆盖。
+::: details 60 秒系统设计面试收束讲法
+“设计高风险 AI 审批系统，核心是把‘模型建议’与‘真实业务动作’拆开：模型只能产出带证据引用的 Schema 化 `action_plan`，独立策略引擎按金额、可逆性、数据分级映射为 `R0–R3`。需要审批的动作冻结为带 Canonical SHA-256 哈希、版本和过期时间的不可变快照，进入原子 CAS 状态机；服务端强校验 RBAC、Maker-Checker 禁止自审和 R3 二次认证。审批支持批准、驳回、转派和**带修改批准**（修改生成新 `revision` 重跑策略校验）。执行前复核哈希杜绝 TOCTOU，下游写入绑定幂等键，超时先对账不盲目重试，多步失败走确定性 Saga 补偿与异常队列。超时 R3 默认拒绝绝不自动放行。最后通过 `approval/modify/reject rate`、SLA 积压和 Append-Only 审计追踪闭环，脱敏改写 diff 回流评测集持续降低人工负担。”
+:::
 
-执行器要区分“尚未调用外部系统”“外部调用超时但结果未知”“明确失败”“已成功”。结果未知时绝不能盲目重试写操作，应先用幂等键查询或对账，避免重复发券、重复扣款。
+## 六、延伸阅读
 
-## 五、审批权限与职责分离
+- [持久化 Agent 工作流](/agent/durable-agent-workflows)：跨小时/跨天暂停等待人工审批的 Checkpointer 与 Temporal 实现
+- [Agent 沙箱执行边界手册](/interview/agent-sandbox-execution-boundaries-playbook)：底层执行隔离
+- [企业 AI 治理与审计系统设计](/interview/enterprise-ai-governance-audit-system-design)：全链路审计账本
+- [工作流工程化](/agent/workflow-engineering)：Saga 补偿与状态机模式
 
-审批人资格不是看 UI 上是否点得到按钮。服务端必须验证：
+## 七、高频面试追问
 
-- 该用户是否属于目标租户/业务线，且拥有对应动作范围的 RBAC/ABAC 权限。
-- 发起人是否不能审批自己提交的高风险动作。
-- 是否满足金额阈值、双人复核、值班角色或地域数据权限。
-- 审批会话是否已二次认证，审批 token 是否短期有效。
+**Q1：如果审批队列积压了 500 条，业务方强烈要求“超过 2 小时没人批就自动通过”，你怎么回应？**
+坚决反对对 **R2/R3 不可逆高风险动作**设“超时自动通过（Fail-Open）”——攻击者只需在深夜或用大量低价值请求把审批队列塞满（DoS 审批人），就能让恶意转账自动放行。正确解法是：1）**R3 永远 Fail-Closed（过期拒绝）**；2）把队列拆细，把真正低风险可逆的 R0/R1 用确定性规则放进自动通道减负；3）R2 配置多级值班表升级（On-call Escalation）；4）审批卡片高亮 **Diff + 原文证据 + 相似历史案例**，把单条人工审核时间从 3 分钟压到 15 秒。
 
-对 R3 场景推荐 maker-checker：模型/业务用户提出，审批角色复核，独立执行服务执行。所有三方身份都应进入审计链。不要把“管理员能做一切”作为默认权限模型。
+**Q2：审批卡片里应该展示什么，才能既让审批人看得快，又防止被间接注入欺骗？**
+展示“**事实 > 模型解释**”：1）顶部突出**确定性结构化参数**（收款人、金额、目标表/文件 Diff、不可逆警告标签），这是即将真正执行的载荷；2）命中的策略规则与风险等级；3）带原文定位链接的检索证据（而非只看模型一段“看起来很合理”的摘要）；4）明确区分“来自外部不可信邮件/附件的原文”与“内部系统权威字段”，避免审批人被外部恶意文案误导点击同意。
 
-## 六、人工接管不是只有批准和拒绝
+**Q3：为什么“批准率高达 99.8%”在 HITL 运营指标里反而是危险信号？**
+只有两种可能：1）该动作其实完全可控、**风险分级过严**，白白浪费专家人力；2）**审批人已陷入严重的审批疲劳**，根本没仔细核对参数就条件反射点“通过”（形同虚设）。可以通过**定期注入少量无害模拟演练单（Canary Error Cases，如故意标错金额）**测算审批人的真实拦截率，同时把真低风险子类升级为规则自动放行 + 事后抽检。
 
-真实业务中，人工通常还会：修改金额、替换收件人、补充证据、选择替代方案、要求模型重新生成、转派到专业队列。审批 API 应支持结构化 outcome：
+**Q4：等待人工审批可能需要 6 小时甚至 2 天，Agent 进程该怎么等？**
+**绝不能让 HTTP 请求或 Python 进程在内存里 `sleep` 干等**（重启即丢状态且占满连接池）。必须依托 **持久化执行引擎（如 Temporal Signal / LangGraph `interrupt()` + Postgres Checkpointer / 任务状态机 + Webhook 回调）**：发出审批单后立刻释放计算线程并将状态持久化落盘；6 小时后审批人点击批准，事件总线携带 `approval_id + rev + signature` 唤醒 Worker 从断点校验哈希并继续执行。
 
-```json
-{
-  "decision": "approved_with_changes",
-  "patched_arguments": {"amount": 50},
-  "reason_code": "LIMITED_COMPENSATION",
-  "comment": "客户等级与证据不足，按标准上限处理"
-}
-```
-
-人工改写后不能沿用模型原有签名或工具参数；应生成新的 action revision，重新做策略校验、权限判断和幂等键绑定。这样既避免参数漂移，也让“人工到底修正了什么”成为可分析数据。
-
-## 七、超时、升级与异常队列
-
-每个审批都要有 deadline。超时策略不是一律自动通过：
-
-- R0/R1 可降级为草稿、延迟执行或回退到人工客服。
-- R2 可按值班表升级到备选审批人，达到上限后拒绝或转异步。
-- R3 默认过期拒绝，绝不因无人响应自动放行。
-
-异常队列应单独处理：模型输出不完整、检索证据冲突、工具预检失败、策略引擎不可用、审批/执行结果不一致。队列项需要清晰的 owner、SLA、重试预算和解决码，不能只把异常写一行日志后让业务人员猜测。
-
-## 八、工具执行的幂等与补偿
-
-批准后的执行仍可能失败。将 `approval_id + action_revision` 映射为外部系统的 idempotency key，确保重复投递不会产生重复副作用。对于多步骤动作，采用 saga 思路：每一步有可验证结果和补偿动作，例如“创建草稿 -> 发送 -> 记录审计”；当后续失败时撤销草稿或标记人工清理，而不是假设可以回滚一切。
-
-模型不能决定补偿策略。补偿与对账是确定性的业务流程，由执行服务、工作流引擎和人工异常队列控制。
-
-## 九、从人工决定回流到质量闭环
-
-审批数据很有价值，但不能直接当成无噪声训练标签。应记录：模型建议、证据、风险特征、人工决定、修改 diff、实际执行结果、后续投诉/退款/满意度。然后分层使用：
-
-1. 统计审批率、驳回率、改写率和处理时长，发现规则或 prompt 的问题。
-2. 将高质量、去敏、明确授权的样本加入离线评测集。
-3. 对反复被改写的字段优化 schema、检索或工具描述。
-4. 在正式训练前做偏差、隐私、代表性和数据污染审查。
-
-目标不是把人工审批率压到零，而是在不降低风险控制的前提下，让低风险、可验证路径自动化，把专家时间集中在真正困难的边界案例。
-
-## 十、可观测性与审计证据
-
-| 指标/证据 | 回答的问题 |
-| --- | --- |
-| approval rate / reject rate / modify rate | 模型建议是否可用，规则是否过严或过松 |
-| pending age 与 SLA breach | 哪些队列正在积压，值班是否不足 |
-| policy hit distribution | 哪类风险/规则触发最多 |
-| action outcome 与 compensation rate | 批准后是否真的成功、是否存在副作用事故 |
-| approver disagreement | 规则是否模糊、模型是否缺乏证据 |
-| immutable audit trail | 谁在何时以什么版本批准了什么参数 |
-
-审计记录应该是 append-only，并按权限脱敏展示。保存完整 prompt、客户数据或模型思考过程不一定合规；优先记录必要的版本、哈希、结构化摘要、证据引用和访问日志。
-
-## 十一、系统设计题回答框架
-
-题目：“设计一个银行客服 Agent，对补偿、账户修改和高风险操作支持人工审批。”
-
-1. 澄清动作类型、风险阈值、审批 SLA、是否可逆、监管留存和租户隔离。
-2. 模型只产出 schema 化 action plan；策略引擎独立判定风险和审批要求。
-3. 生成带版本、证据、参数 hash 和过期时间的审批快照，进入状态机。
-4. 用 RBAC/ABAC、maker-checker 和二次认证验证审批人；支持批准、拒绝、改写、转派。
-5. 执行器仅领取 approved revision，用幂等键、预检、saga 和对账处理副作用。
-6. 超时按风险升级或拒绝，绝不让高风险请求自动放行。
-7. 用审批差异、结果和审计事件做可观测与评测回流，但对训练数据做脱敏与治理。
-
-## 十二、面试高频追问
-
-### Q1：为什么模型置信度不能决定是否自动执行？
-
-模型 token 概率只反映其生成分布，不能证明业务事实、权限、金额限制或监管要求满足。自动化资格必须由确定性策略、可验证证据和动作风险共同决定。
-
-### Q2：审批通过后，模型重新生成了参数怎么办？
-
-旧审批绑定的是不可变 action revision。参数、工具 schema、证据或业务状态变化时，旧审批失效，新的 revision 要重新经过策略和审批；绝不复用“批准过一次”的布尔值。
-
-### Q3：如何避免人工审批成为系统瓶颈？
-
-按风险分流：低风险自动化并抽检，中风险进入明确 SLA 的队列，高风险走专家审批；提供证据摘要、相似案例和结构化差异以缩短决策；用改写/驳回数据优化上游，但不降低必要控制。
-
-### Q4：审批超时能否自动通过？
-
-取决于风险等级和业务契约。R3 不可逆动作默认过期拒绝；低风险可退化为草稿或延迟执行。关键是策略显式、可审计，不能由网络超时隐式决定。
-
-### Q5：批准后工具调用超时，能否直接重试？
-
-先确认外部系统是否已执行。使用幂等键查询/对账；结果未知时进入异常队列或补偿流程。盲目重试写操作会产生重复副作用。
-
-### Q6：人工改写的数据如何用于模型优化？
-
-先保留版本化 diff 和业务结果，再做脱敏、授权、质量和偏差审查。它适合构建 bad case 与离线评测集；是否进入 SFT/DPO 还要看样本规模、代表性和治理许可，不能自动把所有审批记录拿去训练。
-
-## 十三、60 秒收束回答
-
-> 我会把模型输出和真实业务动作分成两层：模型只能生成带证据的结构化计划，独立策略引擎根据动作类型、金额、数据等级和权限决定自动化或审批。审批对象是带参数 hash、版本、证据和有效期的不可变快照，状态机控制 pending、approved、executing、expired 等迁移；人工可批准、拒绝、改写或转派，改写后形成新 revision 重新校验。执行服务只消费已批准 revision，并用幂等键、预检、补偿和对账处理副作用。最后以审批率、改写率、SLA、执行结果和 append-only 审计构成运营与评测闭环。
+**Q5：为什么人工改写 diff 回流后，优先优化“上游规则/检索/Prompt”，而不是直接拿去微调模型？**
+改写记录往往暴露的是**确定性配置缺陷**（例如检索漏了最新补偿上限文档、Tool Schema 单位“元 vs 分”写糊了、Prompt 没写清 VIP 等级豁免规则），改配置小时级见效且零遗忘风险；只有攒够数百–数千条高质量、去敏、跨审批人一致的改写偏好对，且 Prompt/RAG 已达天花板时，才考虑纳入 DPO / KTO 或 SFT 微调。

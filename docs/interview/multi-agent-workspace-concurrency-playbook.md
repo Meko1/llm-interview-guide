@@ -1,25 +1,72 @@
-# 多 Agent 共享工作区并发控制：Worktree、租约、产物与合并队列
+---
+title: "多 Agent 共享工作区并发控制、租约隔离与合并队列手册"
+stageId: l3-advanced
+trackRole: playbook
+order: 323
+difficulty: 进阶
+readingTime: 18 分钟
+updated: "2026-12"
+prerequisites:
+  - text: 多 Agent 编程 Harness 主线
+    link: /learn/l3-advanced/06-multi-agent-coding-harness
+  - text: 多 Agent 协作拓扑
+    link: /agent/multi-agent
+  - text: Claude Code Subagents 机制
+    link: /claude-code/subagents
+outcomes:
+  - 区分文本、语义、共享资源与集成基线四类并发冲突，明确 git worktree 的能力边界
+  - 设计带路径所有权、资源租约、单调 fencing token 与产物契约的 Work Item 协议
+  - 落地包含基线过期校验、语义冲突仲裁与 CI 合并队列的多 Agent 安全合入流程
+---
 
-> 多 Agent 并行写代码的难点不在于开几个会话，而在于如何避免文件覆盖、环境污染、重复修改同一业务规则，以及把在旧基线测试通过的变更错误合入主干。本页将问题拆成文件隔离、任务所有权、共享资源、变更整合和恢复五层。
+# 多 Agent 共享工作区并发控制、租约隔离与合并队列手册
 
-> 委派与上下文契约见 [多 Agent 委派与 Handoff 控制平面](/interview/multi-agent-delegation-handoff-playbook)，工具/Hook/验收见 [智能编码 Agent 企业操作手册](/interview/coding-agent-production-playbook)，中断恢复见 [长运行 Agent 检查点、恢复与人工 Steer](/interview/long-running-agent-recovery-playbook)。
+::: tip 对应主线章节
+本手册对应主线学习路径 [L3-06：多 Agent 编程 Harness](/learn/l3-advanced/06-multi-agent-coding-harness)，聚焦多编码 Agent 并行修改同一代码仓库时的并发控制、隔离原语与 CI 合并门禁。
+:::
 
-## 一、30 秒总答法
+> **定位与姊妹页分工**：[多 Agent 系统架构](/agent/multi-agent) 讲解 Supervisor、Swarm、Handoff 等角色协作拓扑，[Claude Code Subagents](/claude-code/subagents) 讲解子代理配置、上下文隔离与工具权限；本手册聚焦物理工作区与代码交付层的并发控制——git worktree 与容器隔离、不相交路径所有权、共享资源锁、单调 Fencing Token、语义冲突仲裁以及 CI Merge Queue 门禁。任务委派见 [多 Agent 委派与 Handoff 控制平面](/interview/multi-agent-delegation-handoff-playbook)，编码 Agent 验收规范见 [智能编码 Agent 企业操作手册](/interview/coding-agent-production-playbook)，崩溃恢复见 [长运行 Agent 崩溃恢复手册](/interview/long-running-agent-recovery-playbook)。
 
-> 我不让多个 Agent 直接在同一 checkout 编辑。协调器先把任务拆成带输入基线、路径/模块所有权、资源声明、产物契约和验收标准的 work item；每个可写 work item 在独立 worktree 或容器中执行，并获得 TTL 与 fencing token 的 claim。Worktree 解决文件即时覆盖，claim 解决任务重复，资源锁解决 migration、lockfile、端口、共享 sandbox 和发布目标，artifact manifest 解决“改了什么、依赖什么、可否合并”。完成后 Agent 提交临时 branch，Merge Controller 在最新主干重放/合并、运行影响范围测试、安全检查和冲突决议；基线过期或 claim 失效的结果必须 rebase/revalidate，不能静默合入。
+## 一、问题定义与 2025-2026 现状校准（含 30 秒定调）
 
-## 二、并行的四种冲突
+多编码 Agent 并行提速的瓶颈不在同时拉起多少会话，而在如何避免文件相互覆盖、测试环境互相污染、两套 Agent 重复实现同一业务契约，以及把「在过期主干上绿灯通过」的代码合入 `main` 引发集成崩坏。2025-2026 年 Claude Code（[Worktrees](https://code.claude.com/docs/en/worktrees) 与 [Parallel Agents](https://code.claude.com/docs/en/agents)）和 [Codex App](https://openai.com/index/introducing-the-codex-app/) 均已原生内置 git worktree 隔离，但官方同时提醒：worktree 只隔开源码目录与本地分支，既不会自动隔离数据库迁移、端口、测试租户和全局 lockfile，也不能代替 CI 合并队列解决语义冲突。
 
-| 冲突层 | 例子 | Worktree 能否单独解决 | 需要的控制 |
+**30 秒面试定调**：
+我严禁多个 Agent 直接在同一 checkout 目录并发编辑。协调器先把需求拆成声明了 `base_commit`、读写路径所有权、共享资源租约、验收命令和产物契约的 `Work Item`；每个可写任务在独立 git worktree 与容器中运行，并分配带 TTL 和单调递增 `fencing_token` 的 Claim。Worktree 解决文件即时覆盖，单写队列保护 lockfile、schema migration 和公开契约，资源租约隔离端口与临时测试库，Artifact Bundle 取代聊天摘要做交付证据；最终由 Merge Controller 在最新主干队列头执行 rebase、影响面测试与语义仲裁，任何基线过期或 stale fence 的产出都不得静默合入。
+
+## 二、核心机制、架构与选型对比
+
+### 2.1 多 Agent 并行编码的四层冲突模型
+
+| 冲突层级 | 典型生产事故 | Worktree 能否单独解决 | 必需的控制面原语 |
 | --- | --- | --- | --- |
-| 文件文本 | 两个 Agent 修改同一行或 lockfile | 可避免即时覆盖 | 路径所有权、三方合并、冲突队列 |
-| 语义设计 | 分别实现两套鉴权/DTO/错误码 | 否 | 任务边界、接口 contract、设计 owner review |
-| 共享资源 | 同时跑 migration、占端口、写同一测试租户 | 否 | resource lease、namespace、隔离 sandbox |
-| 集成基线 | 都基于旧 main 通过测试 | 否 | merge queue、rebase/revalidate、顺序化发布 |
+| 文件文本冲突 | 两个 Agent 同时编辑同一文件或 `pnpm-lock.yaml` | 仅避免未提交覆盖 | 不相交路径所有权 + 高碰撞文件单写队列 |
+| 语义设计冲突 | 分别在不同目录实现两套鉴权错误码或 DTO 契约 | 否 | API/Schema 契约先串行定稿 + Contract Diff 仲裁 |
+| 共享资源冲突 | 并发执行 DB migration、抢占 8080 端口、清空共享测试库 | 否 | 资源租约 + Ephemeral DB / 端口 Namespace |
+| 集成基线冲突 | 两个分支分别基于旧 `main` 通过单测，合并后破坏主干 | 否 | Merge Queue 串行重放 + 队列头全量影响面重验 |
 
-“每 Agent 一个 branch”只解决第一层的一部分。两个不同文件的改动仍可能共享数据库 schema、公开 API、feature flag 或 release manifest。
+### 2.2 隔离平面与并发配额基线
 
-## 三、Work Item Contract：先声明，再并发
+| 隔离面 | 生产推荐实现 | 常见致命遗漏 | 建议单任务租约 TTL（s） | 建池冷启动预算（s） |
+| --- | --- | --- | ---: | ---: |
+| 源码目录 | 每 Work Item 独立 `git worktree` + 临时分支 | 在主 checkout 直接编辑或未清理孤儿目录 | 1800 | 3 |
+| 依赖与构建缓存 | 按 `lockfile_digest` 只读共享缓存，写入原子发布 | 多 Agent 同时向共享 `node_modules` 写依赖 | 1800 | 8 |
+| 进程与端口 | 独立容器 / PID cgroup + 动态分配端口段 | 测试服务硬编码默认端口或遗留后台僵尸进程 | 1800 | 5 |
+| 测试数据 | 每任务独立 ephemeral DB / 独立 `test_tenant` | 多个测试套件共用同一测试库触发 `TRUNCATE` | 1800 | 6 |
+| 凭证与网络 | Task 级短期最小权限 Token + Egress 白名单代理 | 把宿主 `.env` 生产密钥连带复制到新 worktree | 900 | 2 |
+
+### 2.3 主流编码 Runtime 能力映射
+
+| Runtime | 可直接复用的并发原语 | 企业控制面必须补齐的短板 |
+| --- | --- | --- |
+| Claude Code | `isolation: worktree` 子代理、共享 Task List 与消息总线 | 路径所有权强校验、端口/DB 租约、CI Merge Controller |
+| Codex | 内置多工作区 worktree 与并行执行线程 | 跨模块契约仲裁、高碰撞文件单写锁、主干合并门禁 |
+| OpenClaw | Gateway 级 session / job / subagent 持久化编排 | Git worktree 生命周期、仓库写权限边界、CI 队列 |
+| Hermes | 多独立会话、`/background` 作业与终端策略 | 容器与数据隔离、Artifact 摘要签发、语义合并仲裁 |
+
+## 三、可运行验证脚本与配置契约
+
+### 3.1 Work Item 与 Artifact 交付契约
 
 ```yaml
 work_item:
@@ -27,153 +74,170 @@ work_item:
   base_commit: a1b2c3d
   owner_agent: auth-implementer
   ownership:
-    write_paths: ["services/auth/**", "tests/auth/**"]
-    read_only_paths: ["packages/contracts/**"]
-    forbidden_paths: ["infra/prod/**", "db/migrations/**"]
+    write_paths: ["services/auth/", "tests/auth/"]
+    read_only_paths: ["packages/contracts/"]
+    single_writer_locks: ["db/migrations/", "pnpm-lock.yaml"]
   resources:
     leases: ["test-tenant:auth-17", "port-range:4500-4510"]
-  inputs: { contracts: ["auth-api@4.2.0"], decisions: ["adr-019"] }
-  outputs: { artifacts: ["git-diff", "test-report", "security-scan"] }
-  acceptance: { commands: ["pnpm test auth"], required_checks: ["api-contract"] }
+  acceptance:
+    commands: ["pnpm test auth"]
+    required_checks: ["api-contract-diff", "security-scan"]
   claim: { ttl_seconds: 1800, fence: 21 }
 ```
 
-### 为什么路径所有权仍不够
+### 3.2 零依赖多 Agent 所有权、Fencing 与 Merge Queue 仲裁器
 
-- `packages/contracts/**` 是多个模块的依赖，应由专门 owner 串行修改。
-- lockfile、全局配置、生成代码、schema migration、根 README、CI workflow 是高碰撞文件，应进入显式单写队列。
-- “只改测试”也可能改共享 fixture、端口、测试数据库或 snapshot 基线。
-- 路径匹配只能做 admission 的快速筛选；真实语义冲突仍要由 contract diff、集成测试和 merge queue 发现。
+下面的 Python 脚本实现了完整的多 Agent 并发控制内核：校验不相交写路径与高碰撞单写锁、拒绝过期 `fencing_token` 提交、检测基线 `base_commit` 落后与公开契约冲突（自动转入 `NEEDS_REPLAN` 而非静默合入）。
 
-## 四、隔离执行：Worktree、容器与临时资源
+```python
+from dataclasses import dataclass, field
+from typing import Dict, List, Set, Tuple
 
-Claude Code 文档说明，git worktree 为并行 session 提供独立目录和 branch，subagent 可通过 `isolation: worktree` 获得临时隔离。它同时提醒 worktree 是新 checkout，gitignored 配置复制需要显式规则，未提交变更的清理会丢失内容。[Claude Code Worktrees](https://code.claude.com/docs/en/worktrees)
+SINGLE_WRITER_PREFIXES = ("db/migrations/", "pnpm-lock.yaml", "packages/contracts/", ".github/workflows/")
 
-Codex App 也以 built-in worktree 支持让多个 Agent 在同一 repo 并行工作而不触碰彼此的本地 git 状态。[Introducing the Codex app](https://openai.com/index/introducing-the-codex-app/)
 
-| 隔离面 | 推荐实现 | 常见遗漏 |
-| --- | --- | --- |
-| 源码 | 每 work item 一份 worktree + 临时 branch | 在主 checkout 写文件 |
-| 依赖 | 容器/缓存 key 按 lockfile digest；只读共享缓存 | 多 Agent 同写 `node_modules` 或语言缓存 |
-| 进程 | namespace、端口租约、PID cgroup | 测试 server 占默认端口、遗留后台进程 |
-| 数据 | 每 Agent ephemeral database / test tenant | 清空共享数据库或污染 fixture |
-| 凭证 | task scoped 短期 token | 将个人/生产密钥复制到 worktree |
-| 网络 | allowlist、代理审计、默认无生产 egress | 测试脚本意外调用真实第三方 |
+@dataclass
+class WorkItemClaim:
+    item_id: str
+    agent_id: str
+    base_commit: str
+    write_prefixes: List[str]
+    fence: int
 
-不要用复制脚本把所有 ignored files 带进每个 worktree。只复制无敏感的本地开发配置；密钥由凭证代理按 task/workspace 发行并审计。
 
-## 五、Claim、Lease 与 Fencing
+@dataclass
+class ArtifactBundle:
+    item_id: str
+    fence: int
+    base_commit: str
+    head_commit: str
+    changed_paths: List[str]
+    contracts_changed: List[str]
+    tests_passed: bool
 
-任务列表的 `claimed` 不足以应对崩溃、网络分区或被重启的 Agent。使用可过期 claim：
 
-```text
-READY --claim(fence=21, ttl)--> RUNNING --heartbeat--> RUNNING
-  ^                                  |                    |
-  | lease expired / release           | complete           | stale completion
-  +-----------------------------------+--------------------+--> reject
+class WorkspaceMergeController:
+    def __init__(self, main_head: str):
+        self.main_head = main_head
+        self.next_fence = 1
+        self.active_claims: Dict[str, WorkItemClaim] = {}
+        self.locked_prefixes: Dict[str, str] = {}
+        self.merged_contracts: Set[str] = set()
+
+    def _overlaps(self, a: str, b: str) -> bool:
+        return a.startswith(b) or b.startswith(a)
+
+    def acquire_claim(self, item_id: str, agent_id: str, write_prefixes: List[str]) -> Tuple[bool, str, int]:
+        for p in write_prefixes:
+            for existing_p, holder in self.locked_prefixes.items():
+                if self._overlaps(p, existing_p):
+                    return False, f"OWNERSHIP_CONFLICT({p} vs {existing_p} held by {holder})", -1
+            for sw in SINGLE_WRITER_PREFIXES:
+                if self._overlaps(p, sw) and sw in self.locked_prefixes:
+                    return False, f"SINGLE_WRITER_LOCKED({sw})", -1
+        fence = self.next_fence
+        self.next_fence += 1
+        claim = WorkItemClaim(item_id, agent_id, self.main_head, write_prefixes, fence)
+        self.active_claims[item_id] = claim
+        for p in write_prefixes:
+            self.locked_prefixes[p] = item_id
+        return True, "CLAIMED", fence
+
+    def submit_to_merge_queue(self, bundle: ArtifactBundle) -> str:
+        claim = self.active_claims.get(bundle.item_id)
+        if not claim or bundle.fence != claim.fence:
+            return f"REJECTED_STALE_FENCE(got={bundle.fence})"
+        if not bundle.tests_passed:
+            return "REJECTED_FAILED_TESTS"
+        # Verify agent stayed strictly inside declared ownership
+        for path in bundle.changed_paths:
+            if not any(path.startswith(prefix) for prefix in claim.write_prefixes):
+                return f"REJECTED_OWNERSHIP_VIOLATION({path})"
+        # Semantic arbitration when queue head advanced since base_commit
+        if bundle.base_commit != self.main_head:
+            if set(bundle.contracts_changed) & self.merged_contracts:
+                return "NEEDS_REPLAN_SEMANTIC_CONTRACT_CONFLICT"
+            return "REBASE_AND_REVALIDATE_ON_QUEUE_HEAD"
+        # Atomic merge on current queue head
+        self.main_head = bundle.head_commit
+        self.merged_contracts.update(bundle.contracts_changed)
+        for p in claim.write_prefixes:
+            self.locked_prefixes.pop(p, None)
+        self.active_claims.pop(bundle.item_id, None)
+        return f"MERGED(new_head={self.main_head})"
+
+
+if __name__ == "__main__":
+    ctrl = WorkspaceMergeController(main_head="c0001")
+    ok1, _, f1 = ctrl.acquire_claim("wi_contract", "agent-a", ["packages/contracts/", "services/auth/"])
+    ok2, msg2, _ = ctrl.acquire_claim("wi_overlap", "agent-b", ["services/auth/login.ts"])
+    ok3, _, f3 = ctrl.acquire_claim("wi_ui", "agent-c", ["apps/web/"])
+    assert ok1 and (not ok2) and ok3, (ok1, msg2, ok3)
+
+    # Agent-a merges contract change first, advancing main_head
+    res1 = ctrl.submit_to_merge_queue(
+        ArtifactBundle("wi_contract", f1, "c0001", "c0002", ["packages/contracts/auth.ts"], ["auth-api@v2"], True)
+    )
+    assert res1 == "MERGED(new_head=c0002)", res1
+
+    # Agent-c tries submitting with stale fence -> rejected; valid fence with old base -> rebase & revalidate
+    bad = ctrl.submit_to_merge_queue(ArtifactBundle("wi_ui", f3 - 1, "c0001", "c0003", ["apps/web/a.tsx"], [], True))
+    assert bad.startswith("REJECTED_STALE_FENCE"), bad
+    res3 = ctrl.submit_to_merge_queue(ArtifactBundle("wi_ui", f3, "c0001", "c0003", ["apps/web/a.tsx"], [], True))
+    assert res3 == "REBASE_AND_REVALIDATE_ON_QUEUE_HEAD", res3
+    print("PASS |", msg2, "|", res1, "|", bad, "|", res3)
 ```
 
-1. claim 原子分配单调递增 `fence`，环境、artifact registry 和 Merge Controller 都保存它。
-2. 写 artifact、提交状态、上传报告、申请 merge 都携带 fence；旧 fence 即使 token 尚在也被拒绝。
-3. 心跳只能续当前 owner 的 claim；协调器回收超时 worker 的 worktree、容器、端口和 token。
-4. 不可中断测试/构建标记 `CANCELLING`，最大运行时间后隔离，不能让新 worker 复用同一资源。
+## 四、生产踩坑与线上排障清单
 
-lease 只是“可以尝试工作”，fence 才能让下游拒绝旧 owner 的迟到写入。
+| 线上症状 | 根因定位 | 观测指标与日志证据 | 最小止血与根治方案 |
+| --- | --- | --- | --- |
+| 两个分支各自绿灯，合入主干后 CI 全红或线上海量报错 | 均基于旧 `main` 跑单测，未在队列头重放集成测试与 Contract Diff | `post_merge_main_red_rate` 升高；两个 PR 的 `base_commit` 均落后当前主干 | 禁止 Agent 直接 push 或绕过队列合并；强制所有变更在 Merge Queue 头部 rebase 并重跑影响面测试 |
+| 并发执行数据库测试时出现随机 schema 报错或数据丢失 | Worktree 仅隔离文件，未隔离测试数据库与迁移编号，两个 Agent 冲突生成同序 migration | `db_migration_collision_count > 0`；日志出现重复表创建或外键缺失 | 将 `db/migrations/**` 设为全局单写队列，每 Work Item 强制绑定独立 ephemeral DB / schema |
+| 新建 Worktree 自动复制 `.env` 导致测试脚本误调用真实生产 API | 简单用脚本拷贝全部 gitignored 文件，把开发者本地生产凭证带入沙箱 | Egress 代理审计日志出现非允许域名的出站请求 | 禁止全量拷贝 gitignored 文件；仅注入白名单非敏配置，所有凭证由代理按任务颁发生命周期受限 Token |
+| 超时接管后，已失联旧 Agent 的延迟提交覆盖了新任务产物 | 仅用布尔字段 `claimed=true` 管任务，未在 Artifact Registry 与合并接口校验 `fencing_token` | `artifact_stale_write_reject_count` 缺失，同一 `work_item_id` 出现乱序覆盖 | Claim 分配单调递增 `fence`，所有产物上传、状态更新与合并请求强制比对当前最高 `fence` |
+| 两个 Agent 改了完全不同的文件，合入后业务却出现双重逻辑 | 任务拆分时缺少接口契约约束，各自造了一套 DTO / 鉴权中间件 / Feature Flag | PR 评审或集成测试暴露重复实现；`replan_rate` 与返工轮次居高不下 | 遵循「契约先行」调度顺序：先由单 Owner 串行合并公共契约，再并行派发各消费模块实现 |
 
-## 六、Artifact Contract：Handoff 不靠聊天摘要
+上线前核心核验项：每个 Work Item 明确声明 `base_commit`、读写路径、资源租约与验收命令；lockfile、migration、CI workflow 与公共契约全部纳入单写保护；Claim 过期自动回收 worktree、容器、端口与临时凭证，保留只读 commit 与日志供新 Owner 接管。
 
-```json
-{
-  "work_item_id": "wi_auth_17",
-  "fence": 21,
-  "base_commit": "a1b2c3d",
-  "head_commit": "d4e5f6a",
-  "changed_paths": ["services/auth/login.ts", "tests/auth/login.test.ts"],
-  "contracts_changed": [],
-  "commands": [{"name": "pnpm test auth", "exit_code": 0}],
-  "artifacts": [{"kind": "test-report", "digest": "sha256:..."}],
-  "known_limits": ["integration test requires staging secret"]
-}
-```
+::: details 进阶深挖：60 秒面试防御脚本与 10 Agent 并行修复 Monorepo 架构拆解
+**高频系统设计题**：10 个编码 Agent 在 1 小时内并行修复同一 Monorepo 的支付、鉴权、前端、文档、测试与 CI，要求不影响开发者本地工作，且不污染测试库、不重复 migration、不误合主干。如何设计控制面？
 
-Merge Controller 验证 base commit、claim/fence、ownership、可信 build、测试对当前目标分支是否仍有效。聊天结论只能作为备注，不能成为合并证据。
+1. **Planner（依赖图与所有权规划）**：先解析模块依赖图，把公共 API/Schema 契约与 `db/migrations/**` 划为前置串行单写节点；再将下游服务与前端拆为路径不相交的并行 Work Item，绑定统一 `base_commit` 与验收命令。
+2. **Scheduler（租约与 Fencing 调度）**：按依赖与风险分级派发 Claim，颁发 TTL（如 `1800 s`）与单调递增 `fencing_token`；心跳超时后自动标为可接管并吊销旧 Token。
+3. **Workspace Manager（全栈隔离）**：为每个任务分配独立 `git worktree`、容器、端口段与 ephemeral 测试库，依赖缓存按 `lockfile_digest` 只读挂载，杜绝复制宿主 `.env` 密钥。
+4. **Agent Runner（受限执行与产物打包）**：通过工具 Hook 限制写路径落在 `write_paths` 内；任务结束不靠聊天口头总结，而是产出包含 `head_commit`、变更路径清单、测试日志摘要与安全扫描结果的不可变 `Artifact Bundle`。
+5. **Merge Controller（顺序集成与语义仲裁）**：按「契约优先 -> 关键路径优先」入队，在最新 `main` 队列头执行三方合并与受影响测试；若发现公共契约冲突或测试基线漂移，自动转 `NEEDS_REPLAN` 交回原 Agent 或人工仲裁，严禁为提高合并率静默丢弃 diff。
 
-| 产物 | 正确写入模式 |
-| --- | --- |
-| 代码 diff | Agent 私有 branch；Merge Controller 顺序整合 |
-| API/schema contract | 专门 owner 串行修改，消费者随后并行适配 |
-| 测试报告/coverage | immutable content-addressed blob，append-only index |
-| 构建缓存 | 按 digest 只读共享，写入使用原子 publish |
-| 发布 manifest | 单 writer + prepare/approval/commit |
+**60 秒项目防御脚本**：
+「我们把多编码 Agent 并行从『开多个分支各写各的』重构为五层并发控制面。第一层是 Work Item 契约，派发前先锁死 `base_commit`、不相交写路径和资源清单，把 lockfile、migration 和公共契约纳入全局单写队列。第二层是工作区与运行环境隔离，用 `git worktree` 隔开源码，同时用容器、动态端口、ephemeral 测试库和任务级短期 Token 隔开进程与数据。第三层是带 TTL 和单调 `fencing_token` 的 Claim，彻底堵住超时僵尸 Agent 的迟到覆盖。第四层用不可变 `Artifact Bundle` 取代聊天摘要传递测试和扫描证据。第五层在 Merge Queue 头部顺序 rebase 并重跑影响面测试与 Contract Diff，遇到语义冲突直接转 `NEEDS_REPLAN` 而非静默合入，最终把 10 并发合入主干的破坏率压到接近零。」
+:::
 
-## 七、Merge Queue：隔离不等于可合并
+## 五、延伸阅读与关联实验
 
-```text
-candidate branch + artifact bundle
-  -> ownership/fence/base validation
-  -> rebase or merge onto current queue head
-  -> impacted tests + contract/security checks
-  -> human review when required
-  -> atomic merge / publish receipt
-```
+- [多 Agent 系统协作拓扑与路由](/agent/multi-agent)
+- [Claude Code Subagents 隔离与编排](/claude-code/subagents)
+- [多 Agent 委派与 Handoff 控制平面](/interview/multi-agent-delegation-handoff-playbook)
+- [智能编码 Agent 企业操作手册](/interview/coding-agent-production-playbook)
+- [长运行 Agent 崩溃恢复与人工 Steer 手册](/interview/long-running-agent-recovery-playbook)
+- [L3-06：多 Agent 编程 Harness 主线](/learn/l3-advanced/06-multi-agent-coding-harness)
 
-若 candidate 的 `base_commit` 落后于 queue head：
+## 六、高频面试追问
 
-1. 计算路径、接口、lockfile、migration 和 feature flag 的影响。
-2. 自动三方合并后仍在合并 tree 重新运行受影响测试。
-3. 语义冲突、API contract 变化、测试基线漂移和高风险文件重叠进入 `NEEDS_REPLAN`，由原 Agent 或 owner/human 处理。
-4. Controller 不得为“提高通过率”静默丢弃 Agent diff。
+**Q1：为什么不让多个 Agent 在同一个主分支上随时 `git pull --rebase`？**
+共享目录会立刻引入未保存文件互相覆盖、依赖安装锁竞争、测试服务抢占同一端口和不可复现的脏中间状态；即使改用多目录但频繁实时 rebase，也会不断打断模型上下文并诱发反复重规划。正确解耦方式是「编写期在固定基线的 worktree 完全隔离，交付期由 Merge Controller 串行整合」。
 
-合并顺序可以 dependency-first（contract/schema 先）、risk-first（低风险测试先）或 critical-path-first（先解除阻塞）。无论采用哪种，单次 task 都要固定到单一 contract digest，避免队列中途热更新工具/配置让同一变更失去可复现性。
+**Q2：两个 Agent 修改的文件路径完全没有交集，为什么仍可能发生冲突？**
+路径不相交只是低成本的前置准入筛选，无法捕获跨文件的语义耦合——例如两者隐式依赖同一个 API 字段语义、共享数据库表约束、复用同一个测试 fixture 或修改了互斥的 Feature Flag 开关。因此必须在合并队列中运行 Contract Diff、依赖影响分析与集成测试验证可组合性。
 
-## 八、Runtime 映射与不可假设的行为
+**Q3：如果一个 Agent 运行 25 分钟后失联，它留下的半成品提交还能复用吗？**
+不能直接当作可合并结果，但可以保留为只读 `candidate artifact`。控制面在租约过期后递增 `fencing_token` 使旧 Agent 的一切后续写入失效，新接管者可以读取其 commit diff 和已落盘测试日志避免从零重复探索，但必须在当前最新主干、新 `fence` 和当前策略下重新验证所有变更。
 
-| Runtime | 可借用的并发能力 | 控制面仍需补齐 |
-| --- | --- | --- |
-| Claude Code | worktree session、隔离 subagent、共享 task list/消息 | ownership、环境租约、artifact/merge policy |
-| Codex | 并行线程与 built-in worktree | task contract、共享资源隔离、主干 merge gate |
-| OpenClaw | Gateway/session/job/subagent 编排与持久状态 | git worktree 策略、repo ownership、CI merge queue |
-| Hermes | 多 session、background job、terminal policy | 工作区 clone、资源 namespace、artifact/merge controller |
+**Q4：高碰撞文件（如 `pnpm-lock.yaml` 或根配置文件）在并行场景下怎么优雅处理？**
+不要让 10 个 Agent 各自改 lockfile 然后在合并时解几千行文本冲突。最佳实践是声明「依赖变更请求」而不是直接改锁文件：业务 Agent 在只读锁文件约束下申报新增依赖，由专门的单写 Dependency Owner 节点在队列中统一执行 `install`、安全审计与锁文件更新，再把新基线同步给后续任务。
 
-Claude Code 的 Agent Teams 文档指出，teammate 共享 task list 和消息，但默认不以 worktree 隔离；任务触及同一文件时应先 partition ownership 或显式隔离。能协作不等于可以并发写同一目录。[Claude Code Parallel Agents](https://code.claude.com/docs/en/agents)
+**Q5：Merge Queue 中出现语义冲突时，为什么不能直接调用一个「仲裁 Agent」自动强行解决并合入？**
+自动解决纯格式或导入顺序冲突风险较低，但在业务规则、API 签名或权限逻辑冲突时，仲裁 Agent 缺少业务需求上下文，极易为了「让测试变绿」而静默删除某一方的关键校验或改弱断言。生产门禁要求：一旦触及契约变更、核心风控路径或测试断言改动，一律转入 `NEEDS_REPLAN` 由原任务 Owner 或人工复核。
 
-## 九、系统设计题：十个 Coding Agent 并行修复 monorepo
-
-**题目**：十个 Agent 同时修复支付、鉴权、前端、文档、测试和 CI。要求一小时内出 PR，不影响开发者本地工作，不能污染测试租户、重复 migration 或错误合并。如何设计？
-
-1. **Planner**：从 issue/依赖图生成 work items，指定模块/路径 ownership、contract owner、资源、验收和 base commit；migration 独占。
-2. **Scheduler**：按依赖、风险、预算和资源 claim；提供 TTL/fence，失败后安全转交。
-3. **Workspace Manager**：每项建立 worktree + 容器；临时数据库、端口、缓存与 token namespace 化。
-4. **Agent Runner**：只能写 own paths，最小网络/secret；持续写 checkpoint 和 artifact manifest。
-5. **Merge Controller**：按依赖入队，在 queue head rebase/revalidate；冲突进入 replan/human，验证后才原子合入。
-6. **Cleanup**：claim 到期回收资源，拒绝 stale fence，保留 commit、日志和证据供接管。
-
-### 高频追问
-
-**Q：为什么不让所有 Agent 在同一分支随时 pull/rebase？**
-
-> 共享目录会引入未保存编辑覆盖、依赖安装竞争、测试端口冲突和不可复现中间状态；频繁 rebase 还让模型不断重规划。worktree 隔离编写，Merge Controller 串行整合，才把并行限制在可控边界。
-
-**Q：两个 Agent 只改不同文件，为什么仍要协调？**
-
-> 它们可能共享 API、schema、feature flag、lockfile、fixture 或同一业务假设。路径无交集只是低成本信号；Contract diff、依赖图、集成测试和 merge queue 才验证语义可组合。
-
-**Q：旧 Agent 的提交还能用吗？**
-
-> 只能作为 candidate artifact。新 owner 用当前 fence、主干和 policy 重新验证 diff、测试和资源影响；旧 Agent 的状态写入和自动 merge 都因 stale fence 被拒绝。
-
-## 十、上线检查表
-
-- [ ] work item 有 base commit、ownership、资源 lease、验收、artifact 和 TTL/fence。
-- [ ] worktree、容器、端口、数据库、缓存、网络、凭证按 Agent/work item 隔离；不复制 ignored secrets。
-- [ ] lockfile、migration、CI、生成代码、公开 contract、根配置和 release manifest 有单写或专门 owner。
-- [ ] artifact bundle 可验证 commit、变更路径、测试、扫描、contract diff 与已知限制。
-- [ ] Merge Controller 在当前 queue head 重新验证；语义冲突进入 replan/human，不静默合并。
-- [ ] claim 过期、取消、环境失败和 worker 崩溃会回收资源、拒绝 stale fence 并保留证据。
-- [ ] 演练重叠编辑、并发 migration、端口冲突、旧基线、半完成 worktree、重复完成和 merge 后测试失败。
-
-## 延伸阅读
-
-- [Claude Code Worktrees](https://code.claude.com/docs/en/worktrees)、[Parallel Agents](https://code.claude.com/docs/en/agents)：并行 session、worktree、subagent 和团队边界。
-- [OpenAI: Introducing the Codex app](https://openai.com/index/introducing-the-codex-app/)：并行 Agent、内建 worktree 和本地 git 状态隔离。
-- [多 Agent 委派与 Handoff 控制平面](/interview/multi-agent-delegation-handoff-playbook)、[智能编码 Agent 企业操作手册](/interview/coding-agent-production-playbook)：委派、工具策略、验收证据和交付流程。
+**Q6：Claude Code 的 Agent Teams 与 Worktree 隔离在工程上有什么区别？**
+Agent Teams 侧重多角色通过共享任务列表和消息总线协同探索、分工评审与传递上下文，但默认并不自动为每个 teammate 创建独立 worktree；只要多个 teammate 存在并行写仓库行为，仍须显式配置 `isolation: worktree` 并补齐路径所有权与资源锁，不能把「能发消息协作」误认为「能安全并发写盘」。

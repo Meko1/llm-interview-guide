@@ -1,5 +1,9 @@
 # 推理优化与部署
 
+::: tip 对应四阶段主线（含交互式 KV Cache 显存计算器）
+结合应用侧容量规划、TTFT / TPOT / Goodput 指标与交互式显存账本估算，请见 **[L4-05 推理优化、KV Cache 与容量规划](/learn/l4-mastery/05-inference-and-capacity)**。
+:::
+
 > 把大模型高效、低成本地跑起来对外服务，是工程岗的核心考点。本文系统讲清推理的两阶段与性能特性、核心指标、KV Cache 与 PagedAttention、量化、批处理、投机解码、并行与缓存，以及主流推理框架对比。硬件基础见 [GPU 与硬件](/inference/gpu-hardware)。
 
 ## 一、推理的两个阶段：Prefill 与 Decode
