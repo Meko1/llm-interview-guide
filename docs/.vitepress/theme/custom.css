@@ -1432,3 +1432,16 @@ html {
 ::-webkit-scrollbar-thumb:hover {
   background: var(--vp-c-brand-3);
 }
+
+/* 章节开篇引导问题条（兼容历史文档 .chapter-question） */
+.vp-doc .chapter-question {
+  margin: 14px 0 20px;
+  padding: 12px 16px;
+  border-left: 3px solid var(--vp-c-brand-1);
+  border-radius: 0 10px 10px 0;
+  background: var(--vp-c-bg-soft);
+  color: var(--vp-c-text-1);
+  font-size: 0.96rem;
+  font-weight: 600;
+  line-height: 1.65;
+}
