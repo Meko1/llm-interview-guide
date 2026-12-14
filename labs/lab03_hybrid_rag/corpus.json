@@ -1,0 +1,74 @@
+[
+  {
+    "doc_id": "DOC-A01",
+    "title": "星辰云网关错误码与故障排查手册",
+    "tenant_id": "tenant_a",
+    "acl_roles": ["support", "engineering", "admin"],
+    "version": "v3.2",
+    "updated_at": "2026-02-15",
+    "content": "# 星辰云网关错误码与故障排查手册\n\n## 鉴权与限流错误\n错误码 ERR-4209 表示租户并发连接槽位已耗尽（默认单节点上限 256 路长连接）。处置步骤：先检查客户端连接池是否启用 keep-alive 复用，再在控制台申请扩容至 1024 路，切勿在 1 秒内无退避重试。\n\n## 证书与握手错误\n错误码 ERR-5104 表示双向 TLS（mTLS）客户端证书链过期或 CA 指纹不匹配。排查时需核对证书 notAfter 时间戳并重新下发中间证书，通常 5 分钟内生效。\n\n## 上游超时错误\n错误码 ERR-5408 表示上游推理集群首字响应超过 12000 ms。建议将网关读超时设置为 30000 ms 并开启健康探测摘除。"
+  },
+  {
+    "doc_id": "DOC-A02",
+    "title": "企业硬件产品售后与退换货政策",
+    "tenant_id": "tenant_a",
+    "acl_roles": ["support", "finance", "admin"],
+    "version": "v2.4",
+    "updated_at": "2026-01-20",
+    "content": "# 企业硬件产品售后与退换货政策\n\n## 标准无理由退货窗口\n客户签收硬件设备后 7 个自然日内，若外包装及序列号封条完整且未激活授权，可申请无理由全额退款，财务在仓库验机通过后 3 个工作日内原路返还。\n\n## 质量问题换新与超期特批\n签收 8 至 30 日内出现非人为硬件故障，支持免费更换同型号新品。超过 7 日的个人偏好退货需提交审批单，由售后总监人工复核，并扣除 8% 整备折旧费。\n\n## 单笔自助退款上限\n一线客服通过工单系统发起的自动退款单笔上限为 5000 元人民币；超过 5000 元必须触发二级财务审批与幂等键核验。"
+  },
+  {
+    "doc_id": "DOC-A03",
+    "title": "SKU-GW-900X 工业边缘网关规格书",
+    "tenant_id": "tenant_a",
+    "acl_roles": ["support", "engineering", "admin"],
+    "version": "v1.8",
+    "updated_at": "2026-02-01",
+    "content": "# SKU-GW-900X 工业边缘网关规格书\n\n## 供电与环境参数\n型号 SKU-GW-900X 采用双路 24V DC 冗余电源输入，整机满载功耗 38W，支持 -40℃ 至 70℃ 宽温无风扇运行，防护等级 IP40。\n\n## 接口与算力配置\n标配 4 个 2.5G 以太网口、2 个隔离 RS-485 串口与双 SIM 卡 5G 备份模块。对比入门型号 SKU-EDGE-210（单路 12V、18W），SKU-GW-900X 新增硬件 TPM 2.0 安全芯片与本地 NVMe 日志缓存。"
+  },
+  {
+    "doc_id": "DOC-A04",
+    "title": "企业版 SLA 服务等级协议（Tenant A）",
+    "tenant_id": "tenant_a",
+    "acl_roles": ["support", "finance", "admin"],
+    "version": "v4.0",
+    "updated_at": "2026-03-01",
+    "content": "# 企业版 SLA 服务等级协议（Tenant A）\n\n## 可用性承诺\nTenant A 企业版核心 API 月度可用性承诺为 99.95%（每月计划外停机不超过 21.6 分钟）。旗舰专享集群月度可用性承诺为 99.99%。\n\n## 故障响应与赔付标准\nP1 级全站中断需在 15 分钟内人工响应；若月度可用性低于 99.95% 但不低于 99.0%，按当月服务费的 10% 发放代金券抵扣；低于 99.0% 则抵扣 25%。"
+  },
+  {
+    "doc_id": "DOC-A05",
+    "title": "账号安全、MFA 重置与密钥轮换指南",
+    "tenant_id": "tenant_a",
+    "acl_roles": ["support", "engineering", "admin"],
+    "version": "v2.1",
+    "updated_at": "2026-02-10",
+    "content": "# 账号安全、MFA 重置与密钥轮换指南\n\n## 员工更换手机后的二次验证恢复\n当成员遗失设备或更换手机导致动态口令失效时，可先使用首次绑定保存的 8 位一次性备用恢复码登录；若恢复码也丢失，需由组织安全管理员在审计台核验身份后执行解绑重绑。\n\n## API 访问令牌轮换周期\n生产环境 API Key 建议每 90 天轮换一次，支持新旧密钥 48 小时双活过渡期，避免线上业务中断。"
+  },
+  {
+    "doc_id": "DOC-A06",
+    "title": "Tenant A 财务底价与高管特批通道（机密）",
+    "tenant_id": "tenant_a",
+    "acl_roles": ["admin", "finance"],
+    "version": "v1.3",
+    "updated_at": "2026-03-05",
+    "content": "# Tenant A 财务底价与高管特批通道（机密）\n\n## 渠道折扣底线\n企业版年框合同对外报价折扣不得低于 7.2 折；年度采购额超过 200 万元时，仅 CFO 可批准最低 6.0 折并豁免 SKU-GW-900X 备件押金。\n\n## 异常赔付专项预算\nSLA 故障赔付 SLA 专项准备金账户编号为 FIN-POOL-A88，仅 finance 与 admin 角色可查询余额，严禁一线 support 角色访问。"
+  },
+  {
+    "doc_id": "DOC-B01",
+    "title": "Tenant B 专属 SLA 服务等级与故障赔付补充协议",
+    "tenant_id": "tenant_b",
+    "acl_roles": ["support", "admin"],
+    "version": "v1.0",
+    "updated_at": "2026-03-02",
+    "content": "# Tenant B 专属 SLA 服务等级与故障赔付补充协议\n\n## 定制可用性与 SLA 赔付条款\nTenant B 定制集群月度 SLA 可用性目标为 99.98%，SLA 故障赔付比例最高可达当月账单 40%，专属应急联系人热线为 B-HOTLINE-7799。本 SLA 条款仅适用于 Tenant B。"
+  },
+  {
+    "doc_id": "DOC-B02",
+    "title": "Tenant B 网关错误码 ERR-4209 与配额扩容白名单",
+    "tenant_id": "tenant_b",
+    "acl_roles": ["engineering", "admin"],
+    "version": "v1.1",
+    "updated_at": "2026-03-04",
+    "content": "# Tenant B 网关错误码 ERR-4209 与配额扩容白名单\n\n## Tenant B 内部配额与密钥\nTenant B 在触发 ERR-4209 时默认上限为 4096 路并发连接，内部白名单令牌前缀为 TB-SECRET-9921。严禁向 Tenant A 暴露 Tenant B 任何 SLA 或 ERR-4209 内部配置。"
+  }
+]

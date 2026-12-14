@@ -1,82 +1,210 @@
+---
+title: "Claude Code 扩展机制：Hooks、MCP、Skills 与 Slash Commands 协同"
+stageId: l3-advanced
+trackRole: deep-dive
+order: 186
+difficulty: 进阶
+readingTime: 24 分钟
+updated: "2026-12"
+prerequisites:
+  - text: Claude Code 代码架构
+    link: /claude-code/architecture
+  - text: MCP 协议深入
+    link: /agent/mcp
+  - text: 提示注入与越狱攻防
+    link: /prompt/prompt-injection
+outcomes:
+  - 能够以“确定性约束（Hooks）vs 概率性能力扩展（MCP / Skills / Commands）”框架做扩展选型
+  - 能够编写可落地的 PreToolUse / PostToolUse / Stop Hook 配置与拦截脚本（含退出码契约）
+  - 能够理解 Skills 的渐进披露（Progressive Disclosure）加载机制及其相对常驻 System Prompt 的优势
+  - 能够把 MCP、Hooks、Skills、Slash Commands 与自定义 Agent 组装为端到端团队工作流（Plugin）
+---
+
 # Claude Code 扩展机制（Hooks / MCP / Skills / 命令）
 
-> Claude Code 的强大不只在内置能力，更在**可扩展性**：用 Hooks 加确定性约束、用 MCP 接外部系统、用 Skills 封装专长、用 Slash Commands 和自定义 Agent 定制工作流。这一页讲清四大扩展机制怎么用、各自解决什么问题。功能总览见 [功能总览](/claude-code/overview)。
+::: tip 对应主线章节
+从跨平台协议与生态演进视角学习 MCP、A2A 与插件化 Harness 设计，请见 **[L3-04 工具调用、MCP 与 A2A](/learn/l3-advanced/04-tools-mcp-a2a)** 与 **[L4-01 Harness 工程与持续演进](/learn/l4-mastery/01-harness-and-evolution)**。
+:::
 
-## 一、扩展机制全景：确定性 vs 能力
+> **定位与姊妹页分工**：本页聚焦 **Claude Code 四大扩展机制的职责边界、配置契约、渐进披露与组合编排**。MCP 协议底层 JSON-RPC / 传输层 / 2026 无状态演进见 [MCP 协议深入](/agent/mcp)；内置工具设计见 [工具系统详解](/claude-code/tools)；`CLAUDE.md` 与日常用法见 [最佳实践](/claude-code/best-practices)。
 
-```
-            确定性约束（代码强制）          能力扩展（给模型更多本事）
-            ┌──────────────┐            ┌──────────────────────────┐
-            │    Hooks     │            │  MCP / Skills / 命令 / Agent │
-            │  生命周期拦截  │            │  外部工具/专长/工作流封装    │
-            └──────────────┘            └──────────────────────────┘
-```
+## 一、2025-2026 现状校准：把“建议”与“法律”彻底分开
 
-核心设计哲学：**模型是不可控的（可能忘、可能错），所以关键约束用 Hooks 代码强制；而能力则通过 MCP/Skills 灵活扩展。** 一个管「必须遵守」，一个管「能做更多」。
+给生产级编程 Agent 做二次定制，最核心的设计原则可以用一句话概括：
 
-## 二、Hooks：确定性生命周期钩子
+> **Prompt / Skills 是“概率性建议”（教模型怎么干得更好）；Hooks / 权限策略是“确定性法律”（用代码保证红线 100% 不被突破）。**
 
-Hooks 让你在 Agent 运行的**关键生命周期点**插入自定义脚本（shell 命令），框架在这些点自动触发：
-
-| 典型 Hook 时机 | 用途举例 |
-| --- | --- |
-| 工具执行**前**（PreToolUse） | 拦截危险命令、强制校验参数、注入额外检查 |
-| 工具执行**后**（PostToolUse） | 改完代码自动跑 lint/format、记录审计日志 |
-| 用户提交前/会话事件 | 通知、合规检查、自动化触发 |
-
-**为什么 Hooks 重要**：它是**确定性**的——不依赖模型「记得」遵守规矩，而是用代码**强制执行**。例如「每次写完 .py 文件自动跑 black 格式化」「禁止 Agent 碰 .env 文件」——这些用提示词约束模型不可靠（模型会忘），用 Hook 则 100% 生效。Hook 可以返回「放行/阻止 + 反馈信息」来干预工具执行。
-
-> 一句话：**Prompt 是「建议」，Hook 是「法律」。** 工程上必须遵守的约束放 Hook。
-
-## 三、MCP：接入外部世界
-
-MCP（Model Context Protocol）是标准协议，让 Claude Code 接入**外部工具和数据源**（见 [MCP 协议深入](/agent/mcp)）：
-
-- **内置 MCP vs 外部 MCP**：内置的随 Claude Code 提供；外部的由第三方/你自己实现的 MCP Server 提供。
-- **多种传输**：stdio（本地进程）、Streamable HTTP（远程）等。
-- **工具发现**：连上 MCP Server 后自动发现它暴露的工具/资源/提示，注入给模型可用（常配缓存，如 LRU）。
-- **典型用途**：连数据库查询、连内部 API、连 Jira/GitHub、连浏览器自动化、连私有知识库。
-
-MCP 把「M 个应用 × N 个工具」的集成爆炸降为「M + N」——Claude Code 实现一次 MCP Client，任何 MCP Server 即插即用。
-
-## 四、Skills：「提示即能力」
-
-Skills 把一段「做某类任务的专业提示 + 资源」打包成可复用的技能：
-
-- **数据模型**：Markdown 文件 + Frontmatter（描述、触发条件、可用工具等元数据）。
-- **按需加载**：不是一股脑全塞进上下文，而是根据任务**描述匹配**、按需激活相关技能（预算感知——描述短小，激活才加载全文）。
-- **用途**：封装领域专长（如「写符合某规范的 SQL」「按公司模板生成文档」），让 Agent 在特定任务上表现稳定。
-
-设计哲学：**能力可以是「数据（提示）」而不必是「代码」**——写一段好提示打包成 Skill，就扩展了 Agent 的专长，无需改框架。
-
-## 五、Slash Commands 与自定义 Agent
-
-- **Slash Commands**：`/` 开头的自定义命令，把常用工作流封装成一条命令（如 `/review`、`/commit`）。本质是参数化的提示模板。
-- **自定义 Agent（Subagent 定义）**：用 Markdown 定义一个专用子 Agent（角色、可用工具、系统提示），可从多个来源加载（项目级/用户级），并**过滤工具**（限定它只能用某些工具）。用于把特定职责（如「代码审查 Agent」「测试 Agent」）固化下来。
-
-## 六、四者怎么配合用？
-
-```
-Slash Command（入口）→ 触发一个自定义 Agent（角色专精）
-   该 Agent 用 MCP 工具（接外部系统）+ Skills（领域专长）干活
-   Hooks 在每步工具执行前后强制约束（格式化、安全、审计）
+```text
+                    ┌──────────────────┐
+                    │  入口与编排层     │  Slash Commands (/review) + Custom Subagents
+                    └────────┬─────────┘
+             ┌───────────────┴───────────────┐
+             ▼                               ▼
+  ┌─────────────────────┐         ┌──────────────────────────┐
+  │ 确定性纪律（代码强制）│         │ 能力扩展（按需注入/调用） │
+  │   Hooks 生命周期     │         │  • MCP   (外部工具与数据) │
+  │   Pre/PostToolUse   │         │  • Skills(领域方法与模板) │
+  └─────────────────────┘         └──────────────────────────┘
 ```
 
-典型组合：`/security-review` 命令 → 启动「安全审查 Agent」→ 它用 MCP 连漏洞库、用 Skill 套审查清单 → PostToolUse Hook 记录审计日志。**命令是入口、Agent 是角色、MCP/Skills 是能力、Hooks 是约束。**
+### 四大扩展机制选型速查矩阵
 
-## 高频追问
+| 扩展机制 | 扩展的是什么 | 执行确定性 | 上下文 Token 占用 | 触发方式 | 典型例子 |
+| --- | --- | --- | --- | --- | --- |
+| **Hooks** | 生命周期强制拦截 / 自动化动作 | **100% 确定性（代码）** | **极低（仅拦截反馈进窗）** | 运行时事件自动触发 | 禁读 `.env`、写后自动 `prettier`、拦截 `git push --force` |
+| **MCP** | 外部系统读写工具、资源与数据 | 工具执行确定，**调用时机概率** | 中–高（工具 Schema 占窗） | 模型 Function Calling | 查 PostgreSQL、读 Sentry/Jira/Linear、操控浏览器 |
+| **Skills** | 领域知识、SOP、脚手架与模板 | 概率性（模型遵循） | **极低（渐进披露，按需读全文）** | 模型语义匹配或用户显式调用 | 公司 SQL 规约、PR 模板、故障 RCA 写作规范 |
+| **Slash Commands** | 高频工作流快捷入口 | 入口确定，步骤概率 | 仅调用时展开 | 用户手动输入 `/cmd [args]` | `/review`、`/release-notes`、`/fix-issue 142` |
 
-**Q：Hooks 和提示词约束有什么区别？为什么要用 Hooks？**
-提示词是「建议」，模型可能忘记或绕过；Hooks 是「代码强制」，在工具生命周期点 100% 执行。凡是工程上**必须遵守**的约束（提交前必须过测试、禁止碰敏感文件、改完自动格式化）都该用 Hook，而不是指望模型自觉。一个不确定，一个确定。
+## 二、Hooks：确定性生命周期治理
 
-**Q：MCP 和 Claude Code 内置工具有什么关系？**
-内置工具（Read/Edit/Bash 等）是 Claude Code 自带的核心能力；MCP 是**扩展通道**，让它接入外部世界的工具和数据（数据库、API、第三方系统）。模型调用 MCP 工具和调用内置工具，对它来说是一样的（都走工具调用），区别在能力来源——一个内置、一个外接。
+Hooks 挂载在 Agent 运行时的关键事件点上，通过标准 `stdin` 接收 JSON 事件载荷（工具名、参数、会话 ID、工作目录），并通过**进程退出码或 `stdout` JSON** 决定放行、阻断还是向模型注入纠错反馈。
 
-**Q：Skills 和 MCP 都是扩展，怎么选？**
-Skills 扩展的是「**知道怎么做**」（封装专业提示/方法/模板，纯数据），MCP 扩展的是「**能接触到什么**」（外部工具和数据，需要运行 Server）。要让 Agent 更会做某类任务用 Skill；要让它能操作外部系统用 MCP。常组合使用。
+| 常见生命周期事件 | 触发时机 | 能否阻断动作 | 典型工程用途 |
+| --- | --- | --- | --- |
+| **`PreToolUse`** | 模型发起工具调用后、真实执行前 | **可以**（如 exit 2 阻断） | 拦截 `rm -rf`、禁读/改 `.env`、校验 SQL 必须只读 |
+| **`PostToolUse`** | 工具执行完成后、结果回喂前 | 不可撤回（可追加反馈） | 写 `.py`/`.ts` 后自动跑 `ruff`/`eslint --fix`、写审计日志 |
+| **`UserPromptSubmit`** | 用户提交消息送给模型前 | 可以 | 扫描输入是否误贴明文密钥/PII、注入上下文标签 |
+| **`Notification` / `Stop`** | 等待人工确认或回合即将结束 | `Stop` 可要求继续 | 发送 Slack/桌面提醒；检查是否忘了跑单测 |
 
-**Q：自定义 Agent 为什么要过滤工具？**
-最小权限 + 专注。给「代码审查 Agent」只读工具（不给写/执行），既安全又让它聚焦审查不乱改；给「测试 Agent」测试相关工具。限定工具集能降低出错和越权风险，也让子 Agent 行为更可预测。
+### 生产级配置示例（`.claude/settings.json` + 阻断脚本）
 
-**Q：这套扩展体系对自研 Agent 的启发？**
-分清「约束」和「能力」两类扩展：约束用确定性钩子（代码强制，不靠模型自觉）；能力用插件化机制（工具/提示包，灵活加载）。再用「命令/角色」组织入口和职责。这套「Hooks 管纪律、MCP/Skills 管本事、命令/Agent 管编排」的分工是可复用的 Agent 工程范式。
+```json
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Read|Edit|Write",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 .claude/hooks/block_secrets.py",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Edit|Write",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 .claude/hooks/auto_lint.py",
+            "timeout": 15
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+```python
+#!/usr/bin/env python3
+"""PreToolUse Hook: 确定性拦截对敏感密钥文件的读写，并返回可行动提示。"""
+import json
+import os
+import sys
+from pathlib import Path
+
+BLOCKED_NAMES = {".env", ".env.local", ".env.production", "id_rsa", "id_ed25519"}
+BLOCKED_SUFFIXES = (".pem", ".key", ".p12", ".keystore")
+
+def main() -> int:
+    payload = json.load(sys.stdin)
+    tool_input = payload.get("tool_input", {})
+    raw_path = tool_input.get("file_path") or tool_input.get("path") or ""
+    if not raw_path:
+        return 0
+
+    name = Path(os.path.normpath(raw_path)).name.lower()
+    if name in BLOCKED_NAMES or name.endswith(BLOCKED_SUFFIXES):
+        # 退出码 2 阻断工具调用，并将 stderr 文本直接回喂给模型说明原因
+        sys.stderr.write(
+            f"BLOCKED by policy hook: 禁止访问敏感文件 '{name}'。如需查看环境变量结构，请读取 '.env.example'。\n"
+        )
+        return 2
+    return 0
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+```
+
+> **Hook 工程纪律**：`PostToolUse` 每次 `Edit` 都会触发，**严禁在里面跑 3 分钟的全量构建/集成测试**（会把 Agent 拖死）；只放毫秒–秒级的增量单文件 lint/format，重型测试留给任务收尾阶段。
+
+## 三、MCP 接入：传输层与上下文膨胀治理
+
+MCP（Model Context Protocol）将“M 个 Agent × N 个外部系统”的集成复杂度降至 `M + N`。在 Claude Code 中常见两种配置传输：
+- **`stdio`（本地子进程）**：适合本地 Git/SQLite/私有 CLI 包装器，零端口暴露，生命周期随宿主启停。
+- **`Streamable HTTP`（远程服务，2025–2026 推荐替代旧 SSE）**：适合企业共享的 Jira、Sentry、文档库、内部网关，支持 OAuth 鉴权、负载均衡与无状态水平扩展。
+
+**最容易踩的 MCP 陷阱 —— Schema 上下文爆炸**：同时挂载 5 个企业级 MCP Server（每个暴露 25 个工具，每个 Schema 约 350 tokens）会直接吃掉 **`5 × 25 × 350 = 43,750` tokens**——还没说一句话，200K 窗口先没了五分之一，且工具选错率明显上升。工程对策：
+1. 按项目按需配置 `.mcp.json`，关闭当前仓库无关的 Server；
+2. 对只读查询类场景使用**工具延迟加载 / Tool Search（按需发现 Schema）**；
+3. 锁定第三方 MCP Server 版本与工具定义哈希，防范 **Tool Poisoning / Rug Pull** 间接注入。
+
+## 四、Skills：渐进披露（Progressive Disclosure）与跨工具复用
+
+Skills 是一套轻量开放目录规范（核心为 `SKILL.md` + 可选 `scripts/`、`references/`、`examples/`）：
+
+```text
+.claude/skills/sql-migration/
+├── SKILL.md              # YAML frontmatter (name, description) + 精简 SOP
+├── references/
+│   └── lock_safety.md    # 仅在涉及大表 DDL 时按需读取
+└── scripts/
+    └── check_ddl.py      # 确定性校验脚本（不占用上下文逻辑推理）
+```
+
+**三层渐进披露模型**：
+1. **L1 目录层（常驻）**：会话启动时只注入每个 Skill 的 `name` + `description`（每条约 30–60 tokens），装 40 个 Skill 也仅占 ~2K tokens；
+2. **L2 正文层（触发加载）**：仅当当前任务匹配 `description` 时，模型才 `Read` 该 `SKILL.md` 正文（建议控制 <= 500 行）；
+3. **L3 附属资源层（按需执行）**：详细参考表与校验脚本放子目录，需要时才读或直接通过 `Bash` 执行（只把脚本精简 stdout 放进窗口）。
+
+## 五、端到端协同模式与常见排障表
+
+成熟的团队会把 `Slash Command + Custom Agent + Skill + MCP + Hook` 打包成一个可版本化分发的 **Plugin**：
+
+```text
+开发者输入 /sec-audit HEAD~3..HEAD
+  └─▶ 1. Slash Command 展开参数与目标范围
+        └─▶ 2. 派生只读 Custom Agent (security-reviewer, 禁用 Edit/Write)
+              ├─ 3. 加载 Skill (company-owasp-checklist/SKILL.md) 套用内部审计口径
+              ├─ 4. 调用 MCP (internal-cve-db) 查询依赖组件已知漏洞
+              └─ 5. Hooks 全程护航: PreToolUse 禁读 .env / PostToolUse 写入合规审计日志
+```
+
+| 故障现象 | 常见根因 | 修复方案 |
+| --- | --- | --- |
+| **Skill 写了但模型从来不主动触发** | `description` 写得太抽象（“帮助处理数据库”），缺少具体触发词与场景边界 | 在 `description` 明确写出 `Use when ...` 的具体关键词、文件类型与反例（`Not for ...`） |
+| **把 10 条 SOP 全塞进 `CLAUDE.md`，导致简单任务也极贵** | 混淆了“每次必用规约”与“特定任务专长” | `CLAUDE.md` 只留全局高频约定（<= 150–200 行），低频重型 SOP 拆成按需加载的 **Skills** |
+| **PreToolUse Hook 拦截了 `Read .env`，但 Agent 用 `Bash: cat .env` 绕过** | `matcher` 只匹配了 `Read\|Edit\|Write`，遗漏了 `Bash` / `Grep` | 同时对 `Bash`/`Grep` 加 Hook 校验，并用 **OS 文件权限/容器不挂载 `.env`** 做最终防线 |
+| **Hook 脚本报错导致所有工具全部瘫痪** | 脚本依赖未安装的包、超时或路径用相对路径在子目录执行失败 | 使用仓库根目录环境变量定位脚本、设短 `timeout`、在 CI 对 Hook 脚本本身跑单测 |
+| **团队拉取不受信任的开源仓库后 Hook 自动执行恶意命令** | 仓库级 `.claude/settings.json` 或 `.mcp.json` 含未审计命令 | 首次打开陌生仓库**必须审阅并确认信任**项目级 Hooks 与 MCP 配置，企业托管策略可锁白名单 |
+
+## 六、延伸阅读
+
+- [MCP 协议深入](/agent/mcp)：JSON-RPC、Streamable HTTP 与 OAuth 安全机制
+- [Claude Code 最佳实践](/claude-code/best-practices)：`CLAUDE.md` 瘦身与团队协作落地
+- [Claude Code 子 Agent 与多 Agent](/claude-code/subagents)：自定义 Agent 工具过滤与隔离
+- [提示注入与越狱攻防](/prompt/prompt-injection)：MCP Tool Poisoning 与 Rug Pull 防护
+
+## 七、高频面试追问
+
+**Q1：Hooks、Skills 和 `CLAUDE.md` 三者到底怎么划分边界？**
+- **`CLAUDE.md`**：**全局高频、每次会话都需要**的精简项目背景与常用命令（建议短小常驻）；
+- **`Skills`**：**特定任务才需要**的重型方法论、模板与配套脚本（按需渐进披露，省 Token）；
+- **`Hooks`**：**零容忍、必须 100% 确定执行**的安全拦截、格式化与审计逻辑（代码强制，不靠模型自觉）。
+
+**Q2：什么时候该把一个能力做成 MCP Server，什么时候用“Skill + 现有 CLI（如 `gh` / `kubectl`）”更划算？**
+如果目标系统已有成熟、文档清晰、鉴权完备的本地 CLI（如 `git`、`gh`、`aws`、`psql`），直接用 **Skill 教模型调用 CLI** 往往更轻量——**零常驻 Schema Token 占用**、无需维护额外 Server 进程；当需要**统一远程 OAuth 鉴权、细粒度 RBAC 审计、跨端/无 Shell 环境（Web/IDE/沙箱）复用或返回结构化资源**时，MCP Server 的标准化优势才真正胜出。
+
+**Q3：为什么渐进披露（Progressive Disclosure）能同时提升准确率和降低成本？**
+把 30 份不同领域的 SOP 一次性塞进 System Prompt，不仅每轮多付数万 Token 账单，还会让不相关规则彼此干扰（Context Confusion，例如写前端 CSS 时被后端数据库迁移规则分散注意力）。渐进披露只在需要时加载对应的 1–2 个 Skill，既保住了全局前缀精简，又显著提升了指令遵循信噪比。
+
+**Q4：PreToolUse Hook 返回阻断时，为什么“返回清晰理由”比“静默拒绝”效果好得多？**
+如果 Hook 只返回 `Permission Denied` 而不给原因，模型往往以为是临时权限或路径写法问题，接着反复换 `sed`、`python -c`、`cat` 等变体继续试探（既烧 Token 又像在绕过策略）；把明确原因与合法替代路径写进回喂消息（如“禁止读 `.env`，请改读 `.env.example`”），模型通常 1 拍内就能转向正确方案。
+
+**Q5：在企业里统一分发 Hooks、Skills 和 MCP 时，最大的安全风险是什么？**
+**供应链与恶意仓库风险**。项目级 Hook 本质是“在开发者本机自动执行的任意 Shell 脚本”，第三方 MCP Server 则同时拥有工具执行权与向模型上下文注入文本的能力。企业级治理必须做到：1）陌生仓库首次加载强制人工审核信任；2）内部 Plugin / MCP 走私有签名注册表与版本哈希锁定；3）企业托管策略（Managed Settings）禁止下层覆盖安全 Deny 规则。

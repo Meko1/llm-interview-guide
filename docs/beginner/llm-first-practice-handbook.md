@@ -368,7 +368,7 @@ LLM 输出具有一定随机性，且不同任务对好坏的定义不同。评�
 
 能清楚回答这些问题，就已经具备继续深入的地基。接下来按你的方向选择：
 
-- 想理解底层：进入 [大模型基础总览](/basics/overview)、[Transformer](/basics/transformer) 与 [训练与微调](/finetuning/finetune-overview)。
+- 想理解底层：进入 [大模型基础总览](/basics/overview)、[Transformer](/basics/transformer) 与 [微调范式](/finetuning/finetuning)。
 - 想做知识库：进入 [RAG 基础](/rag/rag-basics) 与 [向量检索](/advanced/vector-search)。
 - 想做智能体：进入 [Agent 基础与架构](/agent/agent-basics)、[工作流与 Agent](/agent/workflow)。
 - 想做 Java 应用：进入 [Spring AI / Java AI 生产化问答](/interview/spring-ai-production-qna)。

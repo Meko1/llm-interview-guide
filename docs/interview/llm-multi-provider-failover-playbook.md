@@ -1,175 +1,201 @@
-# LLM 多供应商故障切换与结果一致性系统设计
+---
+title: "LLM 多供应商故障切换手册：能力矩阵、流式中断与幂等一致性"
+stageId: l4-mastery
+trackRole: playbook
+order: 319
+difficulty: 进阶
+readingTime: 25 分钟
+updated: "2026-12"
+prerequisites:
+  - text: L4-06 可靠性、可观测性与 FinOps
+    link: /learn/l4-mastery/06-reliability-observability-finops
+  - text: 大模型网关架构
+    link: /engineering/llm-gateway
+  - text: LLM 流式输出与会话恢复手册
+    link: /interview/llm-streaming-session-resilience-playbook
+outcomes:
+  - 能够将多供应商 Failover 从简单的 URL 列表升级为“硬约束能力过滤 + 实时健康排序”的确定性路由
+  - 能够按错误类型（连接/429/5xx/未出字超时/半流中断/400/内容审核拒绝）制定安全重试与切换矩阵
+  - 能够解释为何“已吐出部分 SSE Token 后严禁静默拼接备用模型”以及写工具防重放状态机
+  - 能够设计按 deployment 粒度的三态熔断器、备用路径独立质量门禁与定期混沌演练 SOP
+---
 
-> “主模型超时就换备用模型”听起来简单，实际可能造成重复扣费、工具参数格式变化、结构化输出失效、数据跨区域、流式响应半截和质量突然下降。可靠的 failover 是一套能力约束下的路由与恢复系统。
+# LLM 多供应商故障切换与结果一致性手册
 
-## 一、30 秒面试回答
+::: tip 对应主线章节与实验
+结合零依赖 Python 代码动手演练 AI 网关熔断器、退避重试与多模型 Fallback，请见 **[L4-06 可靠性、可观测性与 FinOps](/learn/l4-mastery/06-reliability-observability-finops)** 与 **[Lab 05 生产网关与评测闭环](/labs/lab05-production-gateway-eval)**。
+:::
 
-我不会把 fallback 写成一个 provider 列表。网关先把业务请求规范成内部契约，并根据模型能力矩阵、数据驻留、场景风险、上下文窗口和输出格式计算可用候选。故障时区分连接失败、限流、超时、模型错误和内容策略拒绝：只有可安全重试的错误才切换；带副作用的工具任务必须依靠 idempotency key 和运行状态防止重复执行。流式请求一旦已向用户输出内容，通常不做“无缝换模型”，而是结束当前 run、保留部分结果并明确重试策略。所有路由、fallback、成本、质量和 provider 错误写入 trace；备用路径也要离线评测、灰度和定期演练，不能等主服务挂了才发现不兼容。
+> **定位与姊妹页分工**：本手册聚焦 **多供应商高可用 Failover 的路由契约、错误分类、熔断防雪崩、一致性与混沌演练**。AI 网关整体组件见 [大模型网关](/engineering/llm-gateway)；流式断连重连与断点恢复见 [LLM 流式输出与会话恢复手册](/interview/llm-streaming-session-resilience-playbook)；按任务难度做成本能力分层路由见 [Agent 模型路由与能力治理手册](/interview/agent-model-routing-capability-playbook)；计量与防双扣见 [LLM FinOps 控制面](/interview/llm-finops-metering-budget-control-plane)。
 
-## 二、先定义：什么可以切、什么不能切
+## 一、2025-2026 现状校准与 30 秒定调
 
-| 请求类型 | 是否可自动切换 | 原因 |
+“主模型超时就自动换备用模型”在 Demo 里只需 5 行 `try/except`，在线上却极易酿成 P1 事故：**数据偷偷跨出合规地域、JSON Schema 严格模式失效、内容审核拒绝被备用厂商绕过、流式答复前半句是 Model A 后半句拼了 Model B、Agent 写工具被重复执行扣款两次、以及重试风暴把备用厂商配额瞬间打爆**。
+
+> **30 秒核心定调**：“我不会把 Fallback 写成静态 Provider 列表。核心原则是 **‘Provider 在线 ≠ 对当前请求合法可用’**。网关先将请求归一化为内部契约，按**数据驻留 -> 必需能力（JSON Schema / Tool / Vision / 窗口）-> 质量/安全门槛 -> 实时健康熔断**做不可协商过滤，再按延迟与成本排序。故障时严格区分错误类型：仅可安全重试且未吐出流式字节的错误才切换；**内容安全拒绝严禁切换绕过**；半流中断绝不静默拼接；写工具靠 `idempotency_key` 与状态机防重。所有备用路径必须独立过离线门禁并定期做混沌注入演练。”
+
+## 二、切换边界：什么请求能切、什么绝不能静默切
+
+| 请求类型 | 是否可自动 Failover | 核心约束 / 处理策略 |
 | --- | --- | --- |
-| 幂等的短文本分类 | 通常可以 | 结果可校验，副作用小 |
-| RAG 问答 | 可以但需固定索引与 Prompt | 需保持证据与引用口径 |
-| JSON 结构化输出 | 仅切到兼容 schema 的模型 | JSON mode/tool calling 支持不同 |
-| 流式聊天已输出 token | 不宜静默切换 | 两个模型的措辞和事实可能拼接 |
-| Agent 工具写操作 | 需谨慎，通常暂停恢复 | 可能重复下单、发信、改库 |
-| 推理/视觉/长上下文 | 取决于能力矩阵 | 备用模型可能不支持能力或窗口 |
+| **幂等短文本分类 / 抽取** | **可以** | 输出可 Schema 校验，零外部副作用 |
+| **RAG 只读问答（未出字前）** | **可以** | 锁定同一份检索证据片段与引用格式；备模须过 Faithfulness 门禁 |
+| **严格 JSON Structured Output** | **仅限兼容候选** | 备模必须支持对应 Schema 特性（如 nested `anyOf`/enum），否则改走修复校验 |
+| **流式聊天（已输出 >= 1 token）** | **严禁静默拼接** | 保留已发草稿 + 标记 `provider_interrupted`，由前端显式触发新 `run_id` 重试 |
+| **Agent 写工具调用阶段** | **暂停检查状态** | 先查工具幂等态（`tool_started` 未知态禁重放），**只对未提交推理步切模型** |
+| **内容审核拒绝（Safety Refusal）** | **绝对禁止切换** | 必须透传拒绝语义，严禁借 Fallback 形成“越狱套利通道” |
+| **涉密 / 指定区域驻留租户** | **仅限同区合规池** | 即使全区不可用也应 Fail-Closed 报错，绝不把 CN/EU 数据切去境外端点 |
 
-核心原则：**provider 可用不等于对当前请求可用。** 路由必须先验证能力和安全约束，才谈延迟与价格。
-
-## 三、内部请求契约与能力矩阵
-
-应用不应直接向各厂商拼不同字段。先定义内部请求：
-
-```json
-{
-  "run_id": "r_123",
-  "tenant_id": "acme",
-  "task_class": "rag_answer",
-  "messages": ["..."],
-  "required": ["streaming", "json_schema"],
-  "context_tokens": 48000,
-  "data_residency": "cn",
-  "risk_tier": "high",
-  "idempotency_key": "msg_987"
-}
-```
-
-能力注册表维护而不是硬编码：
-
-| 能力 | 示例 |
-| --- | --- |
-| 输入/输出窗口 | 最大上下文、最大生成长度 |
-| 交互协议 | streaming、tool calling、JSON schema、vision |
-| 质量约束 | 评测分数、支持语言、领域适配 |
-| 运行约束 | 区域、延迟、配额、价格、健康状态 |
-| 安全约束 | 数据保留、内容策略、审计能力 |
-
-能力变化要版本化。供应商升级模型或废弃参数时，先更新契约测试与回归集，再允许进入路由池。
-
-## 四、路由决策顺序
+## 三、路由过滤管线与错误分类重试矩阵
 
 ```text
-request -> tenant/data policy -> required capability filter
-        -> context/window filter -> provider health filter
-        -> quality tier filter -> cost/latency ranking
-        -> selected route + fallback chain snapshot
+Internal Request Contract (tenant, residency, required_caps, ctx_tokens, risk_tier, idem_key)
+   ├─ 1. 硬过滤 (不可协商): 数据驻留 / ZDR 留存协议 -> 必需协议能力 -> 上下文窗口 >= ctx_tokens
+   ├─ 2. 质量与安全过滤   : 已通过该 task_class 离线评测门禁 + 安全合规等级
+   ├─ 3. 健康度过滤       : 跳过 deployment 级熔断器为 OPEN 的节点（HALF-OPEN 仅放少量探针）
+   └─ 4. 软排序与快照     : 综合 TTFT / 成功率 / 单位成本 / 前缀缓存亲和性 -> 固化 route_snapshot
 ```
 
-先做不可协商过滤，再做排序。不要因为某个备用模型便宜就让它接高风险结构化任务；也不要在模型已经输出半个 JSON 后随意切换到不兼容的工具协议。
+### 精确错误分类矩阵
 
-路由结果要成为运行快照的一部分：模型、provider、adapter、Prompt、工具 schema、索引和策略版本都要记录。否则事后无法解释“为什么这次从 A 切到 B”。
+| 上游异常类型 | 退避重试原节点 | 自动切备用节点 | 触发熔断计数 | 额外防雪崩约束 |
+| --- | --- | --- | --- | --- |
+| **DNS / TLS / TCP 连接失败** | 1 次短退避 | **是** | 是 | 指数退避 + Full Jitter |
+| **429 Rate Limit / TPM 耗尽** | 尊重 `Retry-After` / 排队 | **是（限预算内）** | **仅限流计数**（区分单租户 vs 全局） | 控备路并发上限防级联打爆 |
+| **上游 500 / 502 / 503 / 529** | 1–2 次有界重试 | **是** | 是 | 受全局 **Retry Budget（如 <= 10% 总流量）** 限制 |
+| **首字超时（0 byte 已发）** | 视剩余 E2E 预算 | **是** | 是 | 须向上游发 `Cancel` 防隐性计费 |
+| **半流中断（已发部分 delta）** | **否** | **否** | 是 | 结束当前 run，保存已发 chunk 与 usage |
+| **400 Bad Request / Schema 不兼容** | **否** | **否（除非明确适配器降级）** | 否 | 请求本身有错，盲切只会连续报错 |
+| **Content Policy Refusal** | **否** | **绝对禁止** | 否 | 透传安全拦截状态 + 记录审计 |
 
-## 五、错误分类与重试矩阵
+## 四、可运行网关路由 + 能力过滤 + 三态熔断器（纯 Python）
 
-| 现象 | 处理 | 是否切换 provider |
+```python
+from dataclasses import dataclass, field
+import time
+
+@dataclass
+class RouteCandidate:
+    id: str                     # e.g. "azure-eastus:gpt-5-mini@2026-08"
+    residency: str              # "cn" | "eu" | "us"
+    zero_data_retention: bool
+    max_context: int
+    capabilities: set[str]      # {"streaming", "json_schema", "tools", "vision"}
+    certified_tasks: set[str]   # 仅通过离线门禁的 task_class 才允许接流
+    cost_per_1k_usd: float
+    p95_ttft_ms: float
+
+@dataclass
+class CircuitBreaker:
+    fail_threshold: int = 5
+    open_cooldown_sec: float = 30.0
+    state: str = "closed"       # closed | open | half_open
+    consecutive_fails: int = 0
+    opened_at: float = 0.0
+    probe_in_flight: bool = False
+
+    def allow(self, now: float) -> bool:
+        if self.state == "closed":
+            return True
+        if self.state == "open":
+            if now - self.opened_at >= self.open_cooldown_sec:
+                self.state = "half_open"
+                self.probe_in_flight = True
+                return True
+            return False
+        # half_open: 同一时刻只放 1 个探测请求，防止惊群打垮刚恢复的上游
+        return False
+
+    def record(self, ok: bool, now: float) -> None:
+        if ok:
+            self.state, self.consecutive_fails, self.probe_in_flight = "closed", 0, False
+        else:
+            self.consecutive_fails += 1
+            self.probe_in_flight = False
+            if self.state == "half_open" or self.consecutive_fails >= self.fail_threshold:
+                self.state, self.opened_at = "open", now
+
+def select_failover_chain(
+    pool: list[RouteCandidate],
+    breakers: dict[str, CircuitBreaker],
+    req: dict,
+    now: float,
+) -> list[RouteCandidate]:
+    """先做不可协商硬过滤，再按健康与成本/延迟排序，生成本次请求的有序 Fallback 链。"""
+    eligible = []
+    for c in pool:
+        if c.residency != req["residency"]:
+            continue
+        if req.get("require_zdr") and not c.zero_data_retention:
+            continue
+        if c.max_context < req["context_tokens"]:
+            continue
+        if not req["required_caps"].issubset(c.capabilities):
+            continue
+        if req["task_class"] not in c.certified_tasks:
+            continue
+        if not breakers[c.id].allow(now):
+            continue
+        eligible.append(c)
+    # 综合成本与 TTFT 排序（可扩展加入前缀缓存亲和加权）
+    eligible.sort(key=lambda c: (c.cost_per_1k_usd * 100.0 + c.p95_ttft_ms / 1000.0))
+    return eligible[:3]  # 限制最多 3 跳，控制尾延迟与重试放大
+
+pool = [
+    RouteCandidate("us-primary", "us", True, 200_000, {"streaming", "json_schema", "tools"}, {"rag_qa"}, 0.004, 650),
+    RouteCandidate("cn-primary", "cn", True, 128_000, {"streaming", "json_schema", "tools"}, {"rag_qa"}, 0.002, 520),
+    RouteCandidate("cn-cheap-unverified", "cn", True, 128_000, {"streaming", "json_schema"}, set(), 0.0005, 300),
+    RouteCandidate("cn-backup", "cn", True, 128_000, {"streaming", "json_schema", "tools"}, {"rag_qa"}, 0.003, 700),
+]
+cbs = {c.id: CircuitBreaker() for c in pool}
+cbs["cn-primary"].record(False, 100.0)
+cbs["cn-primary"].state, cbs["cn-primary"].opened_at = "open", 100.0
+chain = select_failover_chain(
+    pool, cbs,
+    {"residency": "cn", "require_zdr": True, "context_tokens": 48_000, "required_caps": {"streaming", "json_schema"}, "task_class": "rag_qa"},
+    now=110.0,
+)
+print("Selected safe chain:", [c.id for c in chain])  # 仅选中 cn-backup；跳过境外、未认证与已熔断节点
+```
+
+## 五、防级联雪崩：备用路径治理与混沌演练表
+
+1. **熔断粒度按 `provider + region + deployment`**：不要因为某厂商 `Model-X` 在 `us-east` 报 429，就把它在 `eu-west` 或 `Model-Y` 也一起熔断。
+2. **备用路径独立健康指标与常态小流量保活**：许多团队配置的 Fallback 半年没触发过，真到主供应商宕机那天切过去才发现 **API Key 过期、配额太小、Prompt 格式报 400**。标准做法是**常驻 1%–2% 灰度/金丝雀流量或每日合成探针**验证备路端到端可用。
+3. **全局 Retry Budget（重试预算）与 Hedge 慎用**：当 100% 请求都失败时，“每请求重试 3 次 + 切 2 个备路”会把总流量瞬间放大 **6 倍**，引发全站雪崩。网关必须限制全局重试占比（如 `<= 10%`），超出直接快速失败或降级排队。
+
+| 生产事故现象 | 根因诊断 | 根治措施 |
 | --- | --- | --- |
-| DNS/连接失败 | 短暂重试后熔断 | 可以 |
-| 429/配额不足 | 尊重 Retry-After、排队或切换 | 可以，受租户预算约束 |
-| 上游 5xx | 有界重试、熔断 | 可以 |
-| 请求超时且未收到字节 | 重试或切换 | 通常可以 |
-| 已收到部分流 | 停止并报告中断，建议用户重试 | 不做静默切换 |
-| 400/schema 不兼容 | 修复适配器或降级能力 | 不应盲目重试 |
-| 内容审核拒绝 | 保留拒绝语义 | 不能用备用模型绕过 |
+| **主厂商宕机切到备厂商后，5 秒内备厂商也全线 429 崩盘** | 备厂商只买了低配额 TPM，且叠加 3× 重试风暴瞬间打满 | 为备路做容量预留/PTU 弹性 + **切备路时同步削减低优先级/Batch 流量（Load Shedding）** |
+| **主备切换后，输入费用突然暴涨 3 倍** | 备路没有预热 **Prompt Cache**，所有长上下文多轮对话全部按未缓存原价重算 Prefill | 避免抖动式频繁切主备（加熔断冷却与迟滞阈值）；平时用稳定亲和路由保缓存 |
+| **切到备模型后 JSON 合法率从 99.8% 跌到 82%** | 备模型未支持原生 `strict: true` 约束解码，或 Prompt 未针对备模型重跑回归 | 备模型上线前必须**独立通过 `task_class` 离线门禁**；Trace 单独切片监控备路质量 |
+| **主厂商触发超时但实际完成了生成，切备厂商后两边都扣费** | 网关超时设得过短（如 8s，而推理模型思考需 15s）且未发上游取消 | 按任务 P99 + 安全余量设 TTFT/Read 分离超时；超时立即发 `Abort` 并在账本记录每次 `attempt` |
 
-重试必须有上限、退避和全局预算。盲目“重试 + fallback”会放大流量并制造多次计费。每一次尝试都要记录 attempt 序号和原因。
+::: details 60 秒系统设计面试收束讲法
+“多供应商 Failover 的难点不是配多个 Key，而是**在故障下守住合规、能力、幂等与质量一致性**。我们的网关先定义统一内部请求契约，路由顺序是**先硬过滤再软排序**：按数据驻留、ZDR 协议、窗口长度、JSON/Tool 能力和已通过离线门禁的 `certified_tasks` 筛出合法候选，再剔除 `deployment` 级三态熔断器为 OPEN 的节点，最后按成本和 TTFT 排序并固化快照写进 Trace。重试矩阵严格区分错误：连接/5xx/未出字超时可安全切备路；400 不盲切；**内容安全拒绝严禁切换绕过**；流式已吐字后不静默拼接备模，而是落盘草稿明确结束当前 run；Agent 写工具靠幂等键与状态机保护。同时配全局 Retry Budget 防雪崩、切备路时 Load Shedding 丢弃低优先级流量，并用常态 1% 探针 + 定期混沌演练（注入 429/超时/断流/畸形 JSON）保证备路真能顶上。”
+:::
 
-## 六、幂等与副作用：切换时最容易出事故的地方
+## 六、延伸阅读
 
-生成文本的重复通常只是体验问题；工具写操作重复可能是真实事故。应将 Agent 的运行拆成可恢复状态：
+- [大模型网关架构](/engineering/llm-gateway) 与 [LLM FinOps 控制面](/interview/llm-finops-metering-budget-control-plane)
+- [LLM 流式输出与会话恢复手册](/interview/llm-streaming-session-resilience-playbook)
+- [Agent 模型路由与能力治理手册](/interview/agent-model-routing-capability-playbook)
+- [LLM 推理容量与弹性伸缩设计](/interview/llm-inference-capacity-autoscaling-playbook)
 
-```text
-planned -> authorized -> tool_started -> tool_committed -> observed -> completed
-```
+## 七、高频面试追问
 
-- 执行器用业务幂等键去重，不依赖模型“记得自己调过”。
-- provider 切换前先读取工具状态；`tool_started` 不代表可安全再次执行。
-- 对不可逆动作要求事务、补偿或人工确认；自动 fallback 只恢复未提交的推理步骤。
-- 所有批准与授权绑定到具体任务、参数摘要和过期时间，不能被备用模型复用为泛化权限。
+**Q1：如果主供应商的延迟抖动但没报错（TTFT 从 0.8s 涨到 9s，即“灰故障”），怎么触发切换？**
+传统熔断器只看 HTTP 5xx 会对“慢死（Gray Failure）”完全失明。应采用**慢请求/SLO 违约感知熔断**：把超过 `TTFT_timeout`（如 4s，且 `0 byte` 返回）计为失败；用滑动时间窗统计 **Error Rate + Slow Rate**，一旦违约率超过阈值（如 25%）即打开熔断；同时在 `HALF-OPEN` 阶段用**单探针**测真实 TTFT 恢复后才渐进放量（如 `5% -> 25% -> 100%`），避免惊群。
 
-## 七、流式响应与会话连续性
+**Q2：什么时候可以用“同厂商跨区域（Multi-Region）”切换，什么时候必须“跨厂商（Multi-Vendor）”？**
+- **同厂商跨区域（如 Azure OpenAI EastUS -> SwedenCentral / Bedrock 多区）**：**零 Prompt 漂移、100% Schema 与工具协议一致、质量完全相同**，应作为 **第一跳首选 Fallback**（解决绝大多数单区 429 与局部机房故障）。
+- **跨厂商（如 OpenAI <-> Anthropic <-> 自建 vLLM Qwen/DeepSeek）**：用于抵御**单厂商全局宕机、账单/封号风险或区域合规断供**，但必须投入独立的 Prompt 适配与离线回归门禁成本。
 
-流式请求的正确终态不是“连接断了”。当 provider 在已输出 delta 后失败：
+**Q3：为什么说“对 LLM 盲目做 Hedged Requests（同时发给两个厂商取先返回的）”通常非常危险？**
+传统只读 KV 存储（如 DynamoDB）单次查询极便宜，发对冲请求能压 P99 尾延迟；但 LLM 单次调用消耗大量 **GPU 算力与 Token 账单**，全量对冲直接让**成本与 TPM 消耗翻倍**，还可能自己把配额打成 429。仅在**极少数超高价值/严格低延迟只读路径**，采用 **延迟对冲（Backup Request：等主路超过 P95 仍无首字时才发第 2 路，且首字到达立刻 Cancel 另一路）**，并严格限制对冲预算 <= 5%。
 
-1. 保存已发送事件、引用和 usage，标记 `provider_interrupted`。
-2. 不把备用模型的开头拼到旧文本末尾，避免语义/事实混杂。
-3. UI 显示可解释状态：保留草稿、重新生成或从检查点恢复。
-4. 对可重放的任务，基于同一输入创建新的 `run_id`，并明确新模型/版本。
-5. 对 Agent，将工具完成状态与文本生成状态分离，避免用户误以为动作未执行。
+**Q4：主模型故障切到备模型期间，如何避免用户在多轮对话里体验割裂？**
+在同一次 **Turn（单轮回复）** 内绝不拼接两个模型输出；但在**跨 Turn** 恢复时，务必做三件事：1）剥离上一轮厂商私有的不兼容字段（如加密 thinking 签名块 / 专有 citation 对象），只传标准化 `role + content + tool_result`；2）统一使用该备模型对应的已认证 System Prompt 变体；3）在 `session_affinity` 上适当粘住备模型若干分钟直至主模型彻底稳定，避免每说一句话就在 A/B 两个模型之间反复横跳（也利于备路重建 Prompt Caching）。
 
-详见：[LLM 流式输出与会话恢复设计](/interview/llm-streaming-session-resilience-playbook)。
-
-## 八、熔断、健康检查与避免雪崩
-
-健康不能只看 HTTP 200。每个 route 至少观测：成功率、429/5xx、TTFT、TPOT、结构化输出有效率、内容策略拒绝率和单位成功成本。熔断器常见状态为 closed、open、half-open：
-
-- `closed`：正常发送并积累窗口指标。
-- `open`：短时间不再发新请求，保护上游和本地队列。
-- `half-open`：少量探针验证恢复，避免全量回流造成二次故障。
-
-熔断范围要合理：可按 provider、region、model deployment 或租户配额拆分。把一个模型的 429 当作“整个供应商全挂”会造成不必要的级联切换。
-
-## 九、质量一致性：备用路径也要有门禁
-
-不能只以“返回了文本”判定 fallback 成功。为每个任务等级定义最低质量契约：
-
-| 任务 | 最低门槛示例 |
-| --- | --- |
-| 客服问答 | 引用完整率、拒答策略、解决率 |
-| JSON 抽取 | schema valid rate、字段准确率 |
-| RAG | 授权集合内召回、groundedness、引用页正确率 |
-| Agent | 工具选择/参数、越权拦截、任务完成率 |
-| 代码生成 | 构建/测试通过率、安全扫描 |
-
-备用模型只在通过对应离线评测、成本边界和安全策略后才进入候选池。灰度时单独看 fallback traffic，不能把它混在主模型平均指标里掩盖退化。
-
-## 十、数据驻留、隐私与账单
-
-路由时的数据政策优先级高于价格和延迟：某些租户只能使用指定区域、私有部署或零保留 endpoint。trace 中记录的 prompt、工具结果和错误体必须脱敏；不要为了排障把完整敏感上下文转发到备用厂商。
-
-计量事件应记录：
-
-```text
-run_id, attempt, provider, model, route_reason, fallback_reason,
-input/output/cached tokens, price version, latency, outcome
-```
-
-这样才能区分主路由成本、重试成本、失败成本和降级带来的业务影响，并支持按租户的预算与争议核对。
-
-## 十一、演练与发布
-
-每条 fallback 链都需要定期演练，而不是只写在配置里：
-
-- 注入 429、连接超时、区域不可达、模型输出畸形和流中断。
-- 验证熔断、队列、重试上限和恢复探针是否按预期工作。
-- 回放结构化输出、RAG、工具调用和长上下文的兼容性测试。
-- 检查数据驻留、密钥权限、审计事件和账单是否完整。
-- 发布新 provider adapter 或模型版本时先 shadow，再小流量灰度。
-
-演练结果应形成能力矩阵的证据，而不是一份一次性的故障报告。
-
-## 十二、高频面试问答
-
-**Q：429 发生时一定要切换模型吗？**
-
-不一定。先看是否是单租户配额、临时全局限流还是模型部署异常；可能更适合排队、尊重 Retry-After 或限流。只有备用模型满足能力、数据、质量和预算要求时才切换，且要防止所有请求同时涌向备路由。
-
-**Q：流式输出中断后，为什么不直接接备用模型继续？**
-
-不同模型的语气、事实、引用和内部状态不一致，拼接会产生不可解释的答案；若已执行工具还可能重复动作。应结束旧 run、保留已输出草稿和审计，按产品策略让用户重试或从显式 checkpoint 恢复。
-
-**Q：如何防止 fallback 降低安全性？**
-
-安全策略、授权校验、工具网关和输出控制必须在 provider 之外一致执行；能力矩阵包含内容安全、结构化输出和数据驻留；审核拒绝不能通过换模型绕过；备用路线同样跑对抗评测和灰度。
-
-**Q：多供应商如何避免重复扣费？**
-
-为每次业务请求建立 run 和 attempt，使用幂等键；仅在尚未收到可确认结果且错误可重试时发起下一 attempt；记录每个 provider 的 usage 与价格。工具副作用由业务幂等键和状态机去重，不能只靠 API 重试语义。
-
-## 十三、项目讲法模板
-
-> 我们将多供应商接入统一到模型网关，业务只提交内部请求契约。网关先按数据驻留、上下文窗口、工具/JSON/视觉能力和质量门槛过滤候选，再按实时健康、延迟与成本排序。每个 run 固定路由与 fallback 链；错误按 429、网络、超时、协议不兼容和内容拒绝分别处理，熔断和重试都有预算。流式中断不静默拼接备用模型，工具写操作通过幂等键与执行状态机保护。我们用备用路径的结构化有效率、RAG 引用质量、Agent 安全和失败成本做独立门禁，并定期故障演练。
-
-继续学习：[大模型网关](/engineering/llm-gateway)、[Agent 模型路由与能力治理](/interview/agent-model-routing-capability-playbook)、[MaaS 平台生产实践](/interview/maas-production-qna)、[LLM 推理容量与弹性伸缩设计](/interview/llm-inference-capacity-autoscaling-playbook)、[LLM 流式输出与会话恢复设计](/interview/llm-streaming-session-resilience-playbook)。
+**Q5：为什么不能在主模型返回“内容安全策略拒绝（Content Filter）”时自动切去更宽松的备用模型？**
+这会造成严重的安全与合规漏洞（**Safety Arbitrage / 最低公分母效应**）：攻击者只需不断发边缘越狱请求，只要主模型拦了、网关就贴心地帮他转发给拦截最松的模型，导致整个系统的实际安全水位跌到**所有候选中最弱的那个**。策略拒绝属于“预期业务终态”而非“基础设施故障”，必须直接返回给调用方并记入安全审计。

@@ -1,142 +1,161 @@
-# 量化实战深入（GPTQ / AWQ / SmoothQuant / KV 量化）
+---
+title: "量化实战深入：GPTQ、AWQ、SmoothQuant、FP8、QuaRot 与 KV 量化"
+stageId: l4-mastery
+trackRole: deep-dive
+order: 193
+difficulty: 进阶
+readingTime: 26 分钟
+updated: "2026-12"
+prerequisites:
+  - text: GPU 与硬件基础
+    link: /inference/gpu-hardware
+  - text: 推理性能压测与服务化指标
+    link: /inference/inference-benchmark
+  - text: 知识蒸馏与模型压缩
+    link: /inference/model-compression
+outcomes:
+  - 能够写出均匀仿射量化与对称量化的数学公式，并权衡 per-tensor / per-channel / per-group 粒度
+  - 能够解释 LLM 激活离群值（Outliers）的成因与四大解法（隔离 / 缩放保护 / 平滑迁移 / 正交旋转）
+  - 能够按硬件能力与负载瓶颈在 FP8、NVFP4/MXFP4、AWQ、GPTQ、SmoothQuant、GGUF 间精准选型
+  - 能够制定覆盖任务精度、结构化输出、长上下文 KV 量化与配套 Kernel 的生产上线门禁
+---
 
-> 量化是让大模型「跑得起、跑得省」的第一手段，也是推理岗的高频深挖点。本文参考 [llm-action](https://github.com/liguodongiot/llm-action) 的量化实战体系，系统讲清量化的数学本质、离群值难题、主流算法（GPTQ/AWQ/SmoothQuant）、W#A# 命名法、KV Cache 量化与 QAT。压缩总览（含蒸馏/剪枝）见 [知识蒸馏与模型压缩](/inference/model-compression)，推理全景见 [推理优化与部署](/inference/inference-optimization)。
+# 量化实战深入（GPTQ / AWQ / SmoothQuant / FP8 / KV 量化）
 
-## 面试先背这几句话
+::: tip 对应主线章节
+从端到端容量与成本视角学习量化在推理部署中的投入产出比，请见 **[L4-05 推理优化与容量规划](/learn/l4-mastery/05-inference-and-capacity)**；生产上线验收与灰度排障见 **[模型量化生产验证手册](/interview/model-quantization-production-validation-playbook)**。
+:::
 
-- 量化 = 用低比特整数近似表示高精度浮点权重/激活，核心公式 $x \approx s\cdot(q - z)$（scale 与 zero-point）。
-- 分类维度：**权重量化 vs 权重+激活量化**、**PTQ（训练后）vs QAT（量化感知训练）**、**对称 vs 非对称**、**per-tensor vs per-channel vs per-group**。
-- 大模型量化的最大难题是**激活离群值（outlier）**：少数维度数值极大，导致 per-tensor 量化精度崩。
-- 三大主流：**GPTQ**（逐层误差补偿量权重）、**AWQ**（激活感知保护重要权重通道）、**SmoothQuant**（把激活难度迁移到权重，解决 W8A8）。
-- 命名法：**W4A16** = 权重 4bit、激活 16bit（省显存、访存友好）；**W8A8** = 权重激活都 8bit（能用 INT8 算力提吞吐）。
+> **定位与姊妹页分工**：本页聚焦 **大模型量化的数学机制、激活离群值治理、主流算法对比（GPTQ / AWQ / SmoothQuant / FP8 / QuaRot / NVFP4）、KV Cache 量化与 Kernel 选型**。蒸馏与剪枝见 [知识蒸馏与模型压缩](/inference/model-compression)；QLoRA 4-bit 训练见 [LoRA / QLoRA 详解](/finetuning/lora)；上线验证与回滚演练见 [模型量化生产验证手册](/interview/model-quantization-production-validation-playbook)。
 
-## 一、为什么量化有效、代价是什么
+## 一、2025-2026 现状校准：从 INT4/INT8 走向原生 FP8 与微缩放 FP4
 
-- **收益**：显存占用降低（FP16→INT4 降 4 倍）、访存量下降（decode 是访存瓶颈，量化直接提速）、可用更便宜/更少的卡跑更大模型。
-- **代价**：精度损失。量化引入舍入误差，比特越低损失越大；关键是**用聪明的算法把损失压到可接受范围**。
+2025–2026 年的工业量化版图已大幅清晰，按硬件代际收敛为四条主力方案：
 
-对 LLM 而言，**decode 阶段是 memory-bound**（见 [推理性能压测](/inference/inference-benchmark)），权重量化直接减少每步要读的字节数，所以 **W4A16 常能显著提速且几乎不掉点**——这是 4bit 权重量化流行的根本原因。
+1. **Hopper (H100/H200) / Ada (L40S) 生产默认 —— FP8 (`W8A8 E4M3`)**：相比 INT8，浮点格式（4-bit 指数 + 3-bit 尾数）动态范围大得多，对激活离群值天然宽容；配合 **细粒度 Block-wise / Per-token-Per-channel 缩放**（如 DeepSeek-V3/R1 原生 FP8 块缩放 `1x128` 激活 / `128x128` 权重），精度几乎无损（< 0.3% 掉点）且吞吐直接翻倍。
+2. **Ampere (A100/A10/3090) 显存与低并发首选 —— `W4A16` (AWQ / GPTQ + Marlin Kernel)**：A100 不支持原生 FP8，采用 4-bit 权重量化可将 70B 权重从 `140 GB` 压到 `~38 GB`，直接降低 Decode 访存 3.5× 以上。
+3. **Blackwell (B200/GB200) 新前沿 —— `NVFP4 / MXFP4`**：微缩放浮点（OCP Microscaling，如每 16/32 个元素共享一个 FP8/E8M0 缩放因子），兼顾 4-bit 极致带宽与硬件 Tensor Core 原生吞吐。
+4. **端侧 / Apple Silicon / CPU 首选 —— `GGUF` K-Quants / IQ-Quants（`llama.cpp`）**：按层重要性分配混合比特（如 `Q4_K_M` 平均约 4.8 bpw，保留关键注意力/嵌入层更高精度）。
 
-## 二、量化的数学本质
+## 二、量化数学基础与粒度权衡
 
-把浮点 $x$ 映射到 $b$ 比特整数 $q$：
+将高精度浮点 $x$ 映射到 $b$ 比特有符号整数 $q \in [-2^{b-1}, 2^{b-1}-1]$（或无符号 $[0, 2^b-1]$）：
 
-$$q = \text{round}(x / s) + z, \qquad x \approx s\cdot(q - z)$$
+$$q = \text{clip}\!\Big(\text{round}(x / s) + z,\; q_{\min},\; q_{\max}\Big), \qquad \hat{x} = s \cdot (q - z)$$
 
-- **scale $s$**：缩放因子，决定量化步长。
-- **zero-point $z$**：零点偏移。
-- **对称量化**：$z=0$，范围关于 0 对称，简单快（权重常用）。
-- **非对称量化**：有 $z$，能更好覆盖非对称分布（激活常用）。
-- **absmax**：$s = \max(|x|)/(2^{b-1}-1)$，最简单的定标方式。
+- **对称量化（$z = 0$）**：$s = \frac{\max(|x|)}{2^{b-1}-1}$。硬件乘法展开无额外零点交叉项，计算最快，**权重默认使用**。
+- **非对称量化（$z \neq 0$）**：$s = \frac{x_{\max} - x_{\min}}{2^b - 1}$。能充分利用经 ReLU/GELU/SwiGLU 偏移后的非对称区间，**激活与 KV Cache 常用**。
 
-**量化粒度**（精度与开销的权衡）：
+| 量化粒度 | 缩放因子数量 | 额外存储开销（4-bit 下） | 抗离群值能力 | 典型应用场景 |
+| --- | --- | ---: | --- | --- |
+| **Per-Tensor** | 整张量 1 个 | ~0.00 bit/param | 极差 | 几乎已被 LLM 淘汰 |
+| **Per-Channel / Per-Token** | 每输出通道/每 token 1 个 | ~0.01 bit/param | 中–高 | SmoothQuant、FP8 推理 |
+| **Per-Group (`g=128`)** | 每 128 个权重 1 个 FP16 scale | **~0.125–0.25 bit/param** | 高 | **GPTQ / AWQ 默认配置** |
+| **Block / Microscaling (`g=16/32`)** | 每 16/32 个元素 1 个 E8M0/FP8 | ~0.25–0.50 bit/param | **极高** | **NVFP4 / MXFP4 / FP8** |
 
-| 粒度 | 说明 | 精度 |
-| --- | --- | --- |
-| per-tensor | 整个张量一个 scale | 最省，最容易被离群值毁掉 |
-| per-channel | 每个输出通道一个 scale | 权重量化常用 |
-| per-group | 每 128 个元素一组一个 scale | GPTQ/AWQ 常用，精度/开销折中 |
+## 三、核心难题：激活离群值与四大解法
 
-## 三、核心难题：激活离群值（Outlier）★
+研究发现当 LLM 参数超过 ~6.7B 时，隐藏状态激活 $X$ 的极少数固定特征通道会出现**幅度比其余通道大 20–100 倍的系统性离群值**（与 Attention Sink / 残差流高频 token 聚集有关）。如果直接做粗粒度量化，离群值会把 scale $s$ 撑爆，导致 99% 的正常数值被压进极少数整数桶内，模型直接吐乱码。
 
-研究发现（LLM.int8() 等）：LLM 的激活中存在**系统性离群值**——极少数特征维度的数值比其他大几十上百倍，且随模型变大越明显。
+```text
+应对激活离群值的四代思路
+ ├── 1. 混合精度隔离 (LLM.int8())   ──▶ 离群列单独 FP16 算，其余 INT8（精度好但拆分慢）
+ ├── 2. 重要性缩放保护 (AWQ)         ──▶ 放大 ~1% 关键权重通道保护其舍入精度（W4A16）
+ ├── 3. 难度平滑迁移 (SmoothQuant)   ──▶ Y = (X diag(s)^-1)(diag(s) W)，把激活尖峰分摊给权重（W8A8）
+ └── 4. 正交旋转打散 (QuaRot/SpinQuant) ─▶ 利用 Hadamard 旋转矩阵 H (H^T H = I) 把离群能量均摊到全维度（W4A4）
+```
 
-问题：per-tensor 量化时，离群值把 scale 撑得很大，导致其余正常值被压缩到极少数量化格子里，**精度灾难性下降**。
+### 主流算法与格式全景对比
 
-三种应对思路，对应三种主流算法：
+| 算法 / 格式 | 比特写法 | 需校准数据 | 核心原理 | 主要收益 | 配套高性能 Kernel | 最佳适用场景 |
+| --- | --- | --- | --- | --- | --- | --- |
+| **FP8 (Block/Dynamic)** | **W8A8 (浮点)** | 可选（动态免校准） | E4M3 浮点高动态范围 + 细粒度缩放 | 显存减半 + **算力/吞吐翻倍** | CUTLASS FP8 / FlashInfer | **H100/H200/B200 生产首选** |
+| **AWQ** | **W4A16** | 少量（~128 条） | 观察激活幅度保护 Top ~1% 显著权重通道 | 权重减 73% + **Decode 提速** | **Marlin** / GEMV / Machete | A100/L40S/单卡显存受限 |
+| **GPTQ** | **W4A16** | 少量（~128 条） | 近似逆 Hessian $H^{-1}$ 逐列误差补偿 | 权重减 73% + 高精度 | **Marlin** / ExLlamaV2 | 离线精调权重量化（注意防校准集过拟合） |
+| **SmoothQuant** | **W8A8 (INT8)** | 少量 | 逐通道因子 $s_j = \max(|X_j|)^\alpha / \max(|W_j|)^{1-\alpha}$ | 利用 INT8 Tensor Core 提吞吐 | CUTLASS INT8 / TRT-LLM | 无 FP8 的旧卡（A100/A800）高并发 |
+| **QuaRot / SpinQuant** | **W4A4** | 无 / 少量 | 融合 Hadamard / 可学习正交旋转消除离群值 | 4-bit 全计算 + KV 压缩 | 定制 INT4/FP4 Kernel | 极低比特研究与前沿压缩 |
+| **NVFP4 / MXFP4** | **W4A4 (浮点)** | 少量 / 原生训练 | 每 16/32 元素微缩放 FP4 | 极低显存 + Blackwell 峰值算力 | TensorRT-LLM / CUTLASS 4 | B200 / GB200 大规模推理 |
+| **GGUF (`Q4_K_M`)** | **混合 ~4.8 bpw** | 可选 (`imatrix`) | 超级块双层缩放 + 重要层保 6-bit | 体积小、CPU/Metal 极快 | `llama.cpp` | 本地开发、边缘端侧、Apple Silicon |
 
-1. **混合精度隔离**（LLM.int8()）：把离群值那几列单独用 FP16 算，其余 INT8。简单但有效，是 8bit 权重量化的基础。
-2. **平滑迁移**（SmoothQuant）：把激活的「难量化」按数学等价迁移一部分到权重上。
-3. **重要性保护**（AWQ）：识别并保护对输出影响最大的权重通道。
+> **关键区分**：`W4A16` 在 GPU 上执行时，必须先把 INT4 权重在寄存器里**实时反量化回 FP16**，再用 FP16 Tensor Core 乘以 FP16 激活。因此 **低并发（Memory-Bound）时 `W4A16` 很快**；但到了 **极高并发/长 Prefill（Compute-Bound）时，反量化指令反而可能拖慢速度**，此时 `W8A8`（FP8/INT8）或 `FP4` 真低精度矩阵乘才能继续拉高吞吐。
 
-## 四、三大主流算法 ★
+## 四、可运行算例：离群值破坏 vs Per-Group 与 SmoothQuant 误差对比
 
-### 4.1 GPTQ（权重量化，W4A16）
+```python
+import math
 
-- **思路**：逐层量化，用二阶信息（Hessian 近似）做**误差补偿**——量化某个权重后，调整同层未量化的权重来抵消引入的误差。
-- **特点**：只量化权重（激活仍 FP16），4bit 下精度损失很小；需要少量校准数据。
-- **适用**：追求省显存、单请求/中小并发场景；配 ExLlama/Marlin 等 kernel 提速。
+def quant_dequant_sym(vec: list[float], bits: int = 8) -> list[float]:
+    qmax = (1 << (bits - 1)) - 1
+    amax = max((abs(v) for v in vec), default=0.0)
+    if amax == 0.0:
+        return [0.0] * len(vec)
+    scale = amax / qmax
+    return [max(-qmax, min(qmax, round(v / scale))) * scale for v in vec]
 
-### 4.2 AWQ（Activation-aware Weight Quantization，W4A16）
+def mse(a: list[float], b: list[float]) -> float:
+    return sum((x - y) ** 2 for x, y in zip(a, b)) / len(a)
 
-- **思路**：**激活感知**——不是所有权重同等重要，通过观察激活分布找出「重要权重通道」（约 1%），对其做缩放保护，使量化后损失最小。
-- **特点**：不依赖反向/Hessian，量化快；泛化性好，常用于部署；同为 4bit 权重量化，与 GPTQ 是主要竞品。
+def dot(a: list[float], b: list[float]) -> float:
+    return sum(x * y for x, y in zip(a, b))
 
-### 4.3 SmoothQuant（W8A8）
+# 构造含单个 80x 离群通道的激活向量 x 与平滑权重 w
+x = [0.6, -0.8, 0.5, -0.4, 0.7, -0.9, 0.3, 48.0]
+w = [0.12, -0.15, 0.10, 0.08, -0.11, 0.14, -0.09, 0.10]
+true_y = dot(x, w)
 
-- **思路**：激活难量化、权重好量化，那就把激活各通道的「幅度」按等价变换**迁移一部分到权重**：$Y = (X\,\text{diag}(s)^{-1})\cdot(\text{diag}(s)\,W)$，让激活变平滑、权重仍可量化。
-- **目标**：实现**权重激活都 INT8（W8A8）**，从而能用硬件的 INT8 Tensor Core 提**吞吐**（这是纯权重量化做不到的）。
-- **适用**：高并发、追求吞吐的服务化场景。
+# 1. 朴素 INT8 W8A8 (per-tensor): 48.0 撑爆 x 的 scale
+xq_naive = quant_dequant_sym(x, bits=8)
+wq_naive = quant_dequant_sym(w, bits=8)
+err_naive = abs(dot(xq_naive, wq_naive) - true_y)
 
-> 面试对比：**GPTQ/AWQ 是 W4A16（省显存、提 decode 速度，但计算仍走 FP16）；SmoothQuant 是 W8A8（能用 INT8 算力真正提吞吐）**。选哪个取决于瓶颈是显存还是算力。
+# 2. SmoothQuant 等价迁移 (alpha=0.5): s_j = |x_j|^0.5 / |w_j|^0.5
+alpha = 0.5
+s = [(abs(xi) ** alpha) / max(abs(wi), 1e-6) ** (1.0 - alpha) for xi, wi in zip(x, w)]
+x_smooth = [xi / si for xi, si in zip(x, s)]
+w_smooth = [wi * si for wi, si in zip(w, s)]
+err_smooth = abs(dot(quant_dequant_sym(x_smooth, 8), quant_dequant_sym(w_smooth, 8)) - true_y)
 
-## 五、W#A# 命名法与选型
+print(f"True y={true_y:.4f} | Naive err={err_naive:.4f} | SmoothQuant err={err_smooth:.4f}")
+print(f"Normal-channel x MSE: naive={mse(x[:7], xq_naive[:7]):.6f}")
+```
 
-| 方案 | 权重 | 激活 | 收益 | 场景 |
-| --- | --- | --- | --- | --- |
-| W16A16 | FP16 | FP16 | 基线 | — |
-| **W8A8** | INT8 | INT8 | 用 INT8 算力提吞吐 | 高并发服务（SmoothQuant） |
-| **W4A16** | INT4 | FP16 | 省显存、提 decode 速度 | 显存受限、中小并发（GPTQ/AWQ） |
-| W4A8 / W4A4 | INT4 | INT8/4 | 更激进 | 前沿探索，精度挑战大 |
-| FP8（E4M3） | FP8 | FP8 | 新硬件原生支持，精度好于 INT8 | H100/新卡训练+推理 |
+## 五、KV Cache 量化与 PTQ vs QAT
 
-**FP8** 是趋势：Hopper/Blackwell 原生支持，动态范围比 INT8 好，DeepSeek-V3 等已用 FP8 训练。
+- **KV Cache 量化（`--kv-cache-dtype fp8`）**：在 32K–128K 长上下文高并发下，KV Cache 占用远超模型权重。在 vLLM / SGLang 上开启 **FP8 E4M3/E5M2 KV Cache** 可把并发槽位直接翻倍，常规任务精度损失极小；注意 **Key 往往比 Value 有更明显的通道级离群值**（因此 4-bit KV 方案如 KIVI 对 Key 做 per-channel、对 Value 做 per-token 量化）。
+- **PTQ vs QAT**：
+  - **PTQ（训练后量化）**：只需 128–512 条校准样本、几分钟到几小时，是 **8-bit / 4-bit LLM 的绝对主流**。
+  - **QAT（量化感知训练）**：训练/退火末期插入伪量化 STE（Straight-Through Estimator）节点让权重适应低比特；在 **极低比特（<= 3-bit / 1.58-bit BitNet）**、**端侧小模型（1B–4B 对量化更敏感）** 或 **旗舰模型原生 FP4/FP8 退火** 中收益显著（如 Gemma 3 QAT / Llama QAT 检查点）。
 
-## 六、KV Cache 量化
+## 六、常见踩坑与排障表
 
-长上下文/高并发时，**KV Cache 显存可能超过权重本身**。对 KV Cache 做量化（如 KV8、KV4）能显著提升最大并发数：
+| 现象 | 常见根因 | 排查方式 | 修复方案 |
+| --- | --- | --- | --- |
+| **量化后显存降了，但推理速度反而比 FP16 慢 40%** | 缺少硬件匹配的融合量化 Kernel，框架回退到“先完整反量化到显存再算 GEMM” | 启动日志检查是否命中 `Marlin` / `Machete` / `CUTLASS FP8` | 更换受 Marlin 支持的格式（如 `AWQ`/`GPTQ` `group_size=128, sym=True`）或升级 vLLM |
+| **PPL 只涨了 0.1，但线上代码/JSON/工具调用崩了** | 量化对**长尾精确语法、括号闭合、低概率推理反思 Token**的伤害远大于 PPL 均值 | 在业务 **Schema 合规率、Tool Call 参数准确率与数学/代码集** 上对照 BF16 | **严禁只看 PPL**；保留 `lm_head`、`embed_tokens` 与 MoE `router gate` 为 BF16/FP16 |
+| **GPTQ 在英文上很好，中文/代码任务明显掉点** | 校准集只用了 128 条纯英文 `WikiText2`/`C4`，逆 Hessian 补偿过拟合英文分布 | 对比英文 vs 中文/代码切片掉点 | 校准集按**真实业务语种与领域分布**混采样（中英+代码+多轮对话共 256–512 条） |
+| **开 4-bit KV 量化后长文档“大海捞针”细节丢失** | Key 矩阵离群通道被压缩，导致 64K 处注意力得分扁平化 | 跑 Needle-in-a-Haystack 与 RAG 精确引用评测 | 回退到 **FP8 KV Cache**，或保留最近/最前 Sink Token 为 BF16 |
+| **小模型（1.5B–3B）做 4-bit PTQ 掉点远大于 70B** | 参数越少冗余越低，单位权重的量化噪声无法被高维累加抵消 | 对比同任务 `70B INT4` vs `32B BF16` vs `3B INT4` | 记住经验律：**“大模型 4-bit 通常显著强于同显存的小模型 FP16”**；小模型优先 QAT 或 FP8/Q6_K |
 
-- Key/Value 分别量化，通常 per-token 或 per-channel。
-- 收益：直接增大可容纳的并发请求数（KV Cache 是并发上限的主因）。
-- 风险：KV 量化过激进会伤长上下文准确性，需评估。
-- 与架构手段互补：MQA/GQA/MLA 从结构上减小 KV（见 [Attention 与变体](/basics/attention)、[推理优化与部署](/inference/inference-optimization)）。
+## 七、延伸阅读
 
-## 七、PTQ vs QAT
+- [模型量化生产验证手册](/interview/model-quantization-production-validation-playbook)：量化上线门禁、灰度与回滚实战
+- [知识蒸馏与模型压缩](/inference/model-compression)：蒸馏、剪枝与量化组合拳
+- [LoRA / QLoRA 详解](/finetuning/lora)：4-bit NF4 与双重量化在微调中的应用
+- [推理部署与成本治理高频问答](/interview/inference-cost-qna)：量化选型高频面试题
 
-| | PTQ（训练后量化） | QAT（量化感知训练） |
-| --- | --- | --- |
-| 做法 | 训练完直接量化，用少量校准数据 | 训练/微调时插入伪量化节点，让模型「适应」量化 |
-| 成本 | 低（几分钟~小时） | 高（要训练） |
-| 精度 | 好（GPTQ/AWQ 已很强） | 更好，尤其极低比特 |
-| LLM 现状 | **主流**（大模型重训代价太高） | 少用，多见于极低比特或小模型 |
+## 八、高频面试追问
 
-大模型因为重训昂贵，**几乎都用 PTQ**；QAT 更多出现在端侧小模型或 4bit 以下的探索。
+**Q1：同样占用 ~40 GB 显存，选“70B W4A16（4-bit）”还是“14B/20B FP16”？**
+绝大多数任务上，**70B W4A16 显著更强**。缩放规律与实证（Dettmers et al. *The Case for 4-bit Precision*）表明，在固定总比特预算（模型体积）下，4-bit 通常是精度-体积的帕累托最优点；大模型参数冗余度高，4-bit 量化损失通常只有 1%–2%，远小于把参数量砍到 1/4 带来的能力断崖。
 
-## 八、工程落地建议
+**Q2：为什么说 AWQ 比 GPTQ 泛化性通常更好、量化也更快？**
+GPTQ 通过近似 Hessian 矩阵的逆逐列修改未量化权重以最小化**校准集上的**重构误差 $\|WX - \hat{W}X\|_2^2$，如果校准集与线上分布偏差大，容易过拟合且求逆耗时较长；AWQ 不做逐元素反向误差补偿，而是只用校准集统计各通道平均激活幅度，找出约 1% 显著通道并搜索一个极简的 per-channel 缩放因子 $s$ 来保护它们，过拟合风险更低且速度快数倍。
 
-1. **先定瓶颈**：显存不够 → W4A16（AWQ/GPTQ）；吞吐不够且有 INT8 算力 → W8A8（SmoothQuant）或 FP8。
-2. **务必评估精度**：量化后跑业务评测集（不只看 PPL，要看真实任务指标），对比 FP16 基线。
-3. **配套 kernel**：量化收益要靠高效 kernel 兑现（Marlin、Machete、TensorRT-LLM 的量化 kernel）。
-4. **组合使用**：权重量化 + KV 量化 + 连续批处理叠加，收益最大化。
-5. **别过度量化**：4bit 以下、激活低比特容易崩，收益边际递减而风险陡增。
+**Q3：为什么 SmoothQuant 里的等价变换 $Y = (X \text{diag}(s)^{-1})(\text{diag}(s) W)$ 能缓解 W8A8 精度崩塌？**
+数学上 $\text{diag}(s)^{-1}$ 与 $\text{diag}(s)$ 相乘为单位阵，输出 $Y$ 严格不变；对于激活离群很大的第 $j$ 通道，取较大的 $s_j$（如 $s_j = \max(|X_j|)^\alpha / \max(|W_j|)^{1-\alpha}$，$\alpha \approx 0.5$）会把激活 $X_j$ 压平、同时把对应原本分布非常均匀平坦的权重行 $W_j$ 略微放大——且 $\text{diag}(s)^{-1}$ 可以直接**融合进前一层 RMSNorm/LayerNorm 的权重里**，推理期零额外开销。
 
-## 面试专项：量化上线验收清单
+**Q4：为什么在做模型量化时，通常把 `embed_tokens`、`lm_head`、RMSNorm 和 MoE 路由器（Gate）保留在 FP16/BF16？**
+这些层**参数占比极小（通常 < 3%）**，但对最终数值分布极其敏感：`lm_head` 的微小舍入误差直接翻转 Top-1/Top-K token 排序；MoE `router gate` 的微小偏差会让整个 token 被路由到**完全错误的专家**（引发离散跳变误差）。保留它们高精度几乎不增显存，却能保住大部分精度。
 
-量化面试不要只背 GPTQ、AWQ、SmoothQuant 名词，要能讲清「为什么选、怎么验、失败怎么回滚」。
-
-| 决策问题 | 推荐答法 |
-| --- | --- |
-| 显存不够、想跑更大模型 | 先试 W4A16（AWQ/GPTQ），收益主要是权重显存和 decode 访存 |
-| 吞吐不够、硬件有 INT8/FP8 能力 | 评估 W8A8、FP8 或 TensorRT-LLM 配套 kernel |
-| 长上下文并发不够 | 评估 KV Cache 量化，但必须覆盖长文本和引用准确性 |
-| 端侧或本地部署 | 看 GGUF / llama.cpp 生态，重点是体积、速度和硬件兼容 |
-| 业务强依赖结构化输出或工具调用 | 除了准确率，还要测 JSON 合法率、schema 遵循、工具参数正确率 |
-
-上线验收至少三类门禁：
-
-1. **效果门禁**：真实业务集、长上下文集、结构化输出集、安全拒答集，相对 FP16/BF16 基线的掉点可接受。
-2. **性能门禁**：TTFT、TPOT、goodput、显存、KV 占用、$/百万 token 必须有可量化收益。
-3. **稳定性门禁**：长压、突发并发、极长输入、极长输出、OOM、kernel fallback、灰度和回滚路径。
-
-一句话总结：**量化不是越低比特越好，而是在可接受效果损失内，把有效吞吐和单位成本做到最好**。相关系统题见 [推理部署与成本治理高频问答](/interview/inference-cost-qna)。
-
-## 高频追问
-
-1. **量化的基本原理？** 用低比特整数近似浮点：$x\approx s(q-z)$，scale 定步长、zero-point 定偏移；分对称/非对称、per-tensor/channel/group。
-2. **大模型量化最大的难点是什么？** 激活离群值：少数维度数值极大，撑大 scale 导致 per-tensor 量化精度崩，需混合精度/平滑/重要性保护应对。
-3. **GPTQ 和 AWQ 区别？** 都是 W4A16 权重量化：GPTQ 用 Hessian 做逐层误差补偿；AWQ 靠激活分布识别并保护 ~1% 重要权重通道，更快、部署友好。
-4. **SmoothQuant 解决什么问题？** 把激活的量化难度按等价变换迁移到权重，实现 W8A8，从而用 INT8 算力提吞吐——纯权重量化做不到这点。
-5. **W4A16 和 W8A8 该选哪个？** 瓶颈是显存/decode 速度选 W4A16；瓶颈是吞吐且硬件有 INT8/FP8 算力选 W8A8/FP8。
-6. **为什么要量化 KV Cache？** 长上下文高并发时 KV Cache 占显存超过权重，量化它能直接提升最大并发；但过激会伤长文本精度。
-7. **PTQ 和 QAT 什么区别，大模型用哪个？** PTQ 训练后直接量化（便宜、主流），QAT 训练时感知量化（精度更好但要重训）；大模型因重训昂贵几乎都用 PTQ。
-8. **量化一定要验证什么？** 用真实业务评测集对比 FP16 基线（PPL 不够，要看下游任务指标），并确认有配套高效 kernel 兑现速度收益。
+**Q5：为什么 `W4A16` 在高并发长 Prefill 时，吞吐有时反而打不过 `FP8 (W8A8)`？**
+`W4A16` 的优势是**少读显存**（4 bit vs 8 bit），但它的矩阵乘依然必须在 **FP16 Tensor Core** 上算，还要多执行 INT4->FP16 反量化指令。低并发 Decode 是 Memory-Bound，少读就是硬道理；而高并发大 Batch 与 Prefill 是 Compute-Bound，此时 `FP8` 可以直接调动 **2× 算力的原生 FP8 Tensor Core** 且无需 INT4 解包，吞吐全面反超。

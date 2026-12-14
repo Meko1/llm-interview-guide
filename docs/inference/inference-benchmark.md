@@ -1,137 +1,199 @@
+---
+title: "推理性能压测与服务化指标：TTFT、TPOT、Goodput 与 SLO 容量规划"
+stageId: l4-mastery
+trackRole: deep-dive
+order: 192
+difficulty: 进阶
+readingTime: 25 分钟
+updated: "2026-12"
+prerequisites:
+  - text: GPU 与硬件基础
+    link: /inference/gpu-hardware
+  - text: 推理优化与部署
+    link: /inference/inference-optimization
+  - text: L4-05 推理优化与容量规划
+    link: /learn/l4-mastery/05-inference-and-capacity
+outcomes:
+  - 能够精确定义并区分 TTFT、TPOT、ITL、E2E、Throughput 与 Goodput 的计算口径与业务意义
+  - 能够设计控制变量严格的压测实验（长度分布、泊松到达、前缀缓存命中率、流式与 Warmup）
+  - 能够绘制并发-延迟-吞吐甜点区曲线，并基于 Goodput 核算满足 SLO 的单位 Token 成本
+  - 能够按 TTFT / TPOT / 尾延迟抖动快速定位 Prefill 阻塞、KV 抢占与排队根因
+---
+
 # 推理性能压测与服务化指标
 
-> 「你怎么评估一个 LLM 推理服务够不够快、扛不扛得住？」这是推理/工程岗的必考题。本文参考 [llm-action](https://github.com/liguodongiot/llm-action) 的推理性能压测经验，讲清核心指标（TTFT/TPOT/吞吐/goodput）、压测方法论、性能与成本的权衡曲线，以及常见调优手段。推理原理见 [推理优化与部署](/inference/inference-optimization)，框架选型见 [推理框架对比](/inference/serving-frameworks)。
+::: tip 对应主线章节
+从全站容量规划、SLO 制定与成本核算视角串联推理压测与 FinOps，请见 **[L4-05 推理优化与容量规划](/learn/l4-mastery/05-inference-and-capacity)** 与 **[L4-06 可靠性、可观测性与 FinOps](/learn/l4-mastery/06-reliability-observability-finops)**。
+:::
 
-## 面试先背这几句话
+> **定位与姊妹页分工**：本页聚焦 **LLM 推理服务的指标体系、压测方法论、Goodput 容量门禁与尾延迟归因**。硬件 Roofline 基础见 [GPU 与硬件基础](/inference/gpu-hardware)；框架选型（vLLM / SGLang / TensorRT-LLM）见 [推理框架对比](/inference/serving-frameworks)；面试高频系统题见 [推理部署与成本治理高频问答](/interview/inference-cost-qna)。
 
-- LLM 推理两阶段：**Prefill（处理 prompt，算力密集）** 和 **Decode（逐 token 生成，访存密集）**，指标要分开看。
-- 用户侧看**延迟**：**TTFT（首 token 延迟）** 和 **TPOT/ITL（每 token 间隔）**；系统侧看**吞吐**：总 token/s、请求 QPS。
-- **吞吐和延迟是矛盾的**：batch 越大吞吐越高但单请求延迟越高，要找满足 SLA 前提下的最大吞吐。
-- **goodput**（满足 SLA 的有效吞吐）比裸吞吐更有意义——吞吐再高但都超时也没用。
-- 压测要区分**离线批处理**（追求吞吐/成本）和**在线服务**（追求延迟 SLA），两者优化目标完全不同。
+## 一、2025-2026 现状校准：为什么“裸峰值 token/s”是最具误导性的数字
 
-## 一、先分清两个阶段
+只报一个“某卡跑出了 4,800 tokens/s”的压测结论在生产评审中**完全不合格**。2025–2026 年的工业压测已全面转向以下四项硬标准：
 
-| 阶段 | 特征 | 瓶颈 | 对应指标 |
+1. **以 Goodput（合规有效吞吐）取代裸吞吐**：DistServe、vLLM 与各大云厂商基准统一把**同时满足 TTFT 与 TPOT/ITL 双 SLO 阈值（通常看 P90/P95/P99 而非均值）**的请求吞吐作为唯一上线口径。
+2. **必须区分 TPOT 与 ITL**：平均 `TPOT` 会掩盖单次 Chunked Prefill 抢占或 KV Swap 造成的 **2 秒“打字机卡顿”**；必须同时追踪逐 Token 间隔 **ITL（Inter-Token Latency）的 P99**。
+3. **必须建模 Prefix Cache 命中率与 Reasoning Token**：现代 Agent / RAG 流量拥有 50%–85% 共享系统前缀，而推理模型会吐出数千隐式思考 Token。用“随机乱码 512->128”压测会严重错估真实 TTFT 与显存水位。
+4. **Pareto 前沿曲线替代单点对比**：对比两个框架或精度（如 FP8 vs AWQ）必须画出 **横轴 `每用户速度 (1/TPOT)` vs 纵轴 `每 GPU 吞吐 (tok/s/GPU)`** 的帕累托前沿，才能看出不同 SLO 下的真正赢家。
+
+## 二、两阶段瓶颈与核心指标全表
+
+| 阶段 | 计算特征 | 硬件瓶颈 | 主导指标 | 主要影响因素 |
+| --- | --- | --- | --- | --- |
+| **Prefill（首字填充）** | 并行处理完整 Prompt 矩阵乘 | **Compute-Bound** | **TTFT** | 排队时长、Prompt 长度、Prefix Cache 命中率、是否启用 Chunked Prefill |
+| **Decode（逐词生成）** | 自回归每步读权重 + 全量 KV | **Memory-Bound** | **TPOT / ITL** | HBM 带宽、量化比特、Batch Size、KV Cache 总量、TP 通信延迟 |
+
+| 指标 | 精确公式 / 口径 | 典型在线聊天 SLO | 典型 RAG / Agent SLO | 常见统计陷阱 |
+| --- | --- | ---: | ---: | --- |
+| **TTFT** | `t_first_token - t_request_sent` | P95 <= 0.8–1.5 s | P95 <= 1.5–3.0 s | 漏掉排队等待时间或客户端网络 RTT |
+| **TPOT** | `(t_last - t_first) / max(1, N_out - 1)` | P95 <= 30–50 ms | P95 <= 40–80 ms | 误除以 `N_out` 而非 `N_out - 1`；均值掩盖卡顿 |
+| **ITL** | `t_i - t_{i-1}`（相邻两 token 间隔） | P99 <= 80–120 ms | P99 <= 150 ms | SSE 服务端合并多个 token flush 导致失真 |
+| **E2E Latency** | `TTFT + TPOT × (N_out - 1)` | 视输出长度定 | 视工具轮数定 | 跨不同输出长度直接比较未归一化 E2E |
+| **Output Throughput** | `总输出 tokens / 压测总时长` | 越高越好 | 越高越好 | 牺牲延迟拉爆 batch 刷出的无效峰值 |
+| **Goodput** | **满足全部 SLO 的请求 RPS 或 tok/s** | **上线门禁核心** | **上线门禁核心** | 未剔除 `5xx` / 超时 / 截断失败请求 |
+
+## 三、延迟-吞吐权衡曲线与压测方法论
+
+```text
+Goodput (有效 RPS) ↑          延迟 P95 ↑
+  |        * * (甜点区)           |                 / (排队雪崩)
+  |      *     *                  |                /
+  |    *         \ (SLO 违约)     |          ____/
+  |  *            \               |   ______/  <-- SLO 红线
+  +------------------→ 到达率 λ    +------------------→ 到达率 λ
+```
+
+- **闭环压测（固定并发 `concurrency = C`）**：客户端始终维持 `C` 个在途请求，一个结束立刻发下一个。**优点**：适合探测硬件吞吐极限与显存上限；**缺点**：存在“协同遗漏（Coordinated Omission）”——服务端变慢时客户端自动减速，**掩盖真实排队雪崩**。
+- **开环压测（泊松到达 `request_rate = λ RPS`）**：按指数分布间隔独立发起请求（可选 Gamma 分布模拟突发流量）。**最贴近真实线上流量**，能准确暴露服务拐点与排队延迟飙升。
+
+### 合格压测报告必须锁定的 6 组控制变量
+
+1. **硬件与拓扑**：卡型、卡数、NVLink/PCIe、CPU/内存、CUDA/驱动版本。
+2. **模型与引擎**：精确模型快照、权重/KV 精度（BF16/FP8/W4A16）、并行方式（TP/PP/DP/EP）、引擎版本与完整启动 flag（`max_num_seqs`、`gpu_memory_utilization`、`enable_chunked_prefill`、`enable_prefix_caching`）。
+3. **负载分布**：`input_len` 与 `output_len` 的真实直方图/分位数（而非单一常数），以及**前缀共享比例**（0% vs 70%）。
+4. **解码设置**：`ignore_eos` 是否关闭（注意：测输出分布时强行 `ignore_eos=true` 仅用于对齐长度对比）、温度与 `max_tokens`、是否流式 SSE。
+5. **到达模式与预热**：至少 **30–60 秒 Warmup**（排除 CUDA Graph 捕获、JIT 编译与首轮缓存冷启动），稳定采集 >= 3–5 分钟或 >= 500–1,000 条请求。
+6. **成本口径**：明确 GPU 小时租价，**必须用 Goodput 而非超 SLO 裸吞吐**计算 `USD / 1M output tokens`。
+
+## 四、常用工具命令与 Goodput / 成本计算脚本
+
+主流开源压测工具：**`vllm bench serve`**（vLLM 原生）、**`sglang.bench_serving`**、**NVIDIA `genai-perf`**（支持多后端与完整图表）、**`evalscope perf`**（中文生态友好）与 **`locust` / `k6`**（端到端含网关鉴权压测）。
+
+```bash
+# 示例：使用 vLLM 原生开环泊松压测（模拟 6 RPS，输入均值 2048，输出均值 512）
+vllm bench serve \
+  --backend openai-chat \
+  --base-url http://127.0.0.1:8000 \
+  --endpoint /v1/chat/completions \
+  --model Qwen/Qwen2.5-32B-Instruct-FP8 \
+  --dataset-name random \
+  --random-input-len 2048 \
+  --random-output-len 512 \
+  --request-rate 6.0 \
+  --num-prompts 600 \
+  --percentile-metrics ttft,tpot,itl,e2e \
+  --metric-percentiles 50,90,95,99
+```
+
+```python
+from dataclasses import dataclass
+import math
+
+@dataclass(frozen=True)
+class ReqTrace:
+    ok: bool
+    input_tokens: int
+    output_tokens: int
+    ttft_ms: float
+    tpot_ms: float
+    itl_p99_ms: float
+
+def quantile(vals: list[float], q: float) -> float:
+    s = sorted(vals)
+    idx = min(len(s) - 1, max(0, math.ceil(q * len(s)) - 1))
+    return s[idx]
+
+def summarize_goodput(
+    traces: list[ReqTrace],
+    duration_sec: float,
+    gpu_hourly_usd: float,
+    num_gpus: int,
+    ttft_slo_ms: float = 1500.0,
+    tpot_slo_ms: float = 50.0,
+) -> dict[str, float]:
+    """计算裸吞吐、SLO Goodput 达标率及合规口径 USD / 1M output tokens。"""
+    ok_reqs = [r for r in traces if r.ok]
+    good_reqs = [
+        r for r in ok_reqs
+        if r.ttft_ms <= ttft_slo_ms and r.tpot_ms <= tpot_slo_ms
+    ]
+    raw_out_tok_s = sum(r.output_tokens for r in ok_reqs) / duration_sec
+    good_out_tok_s = sum(r.output_tokens for r in good_reqs) / duration_sec
+    cluster_usd_per_sec = (gpu_hourly_usd * num_gpus) / 3600.0
+    usd_per_1m_good_out = (
+        (cluster_usd_per_sec / good_out_tok_s) * 1e6 if good_out_tok_s > 0 else float("inf")
+    )
+    return {
+        "total_reqs": len(traces),
+        "slo_attainment_pct": round(len(good_reqs) / max(1, len(traces)) * 100.0, 2),
+        "ttft_p95_ms": round(quantile([r.ttft_ms for r in ok_reqs], 0.95), 1),
+        "tpot_p95_ms": round(quantile([r.tpot_ms for r in ok_reqs], 0.95), 1),
+        "raw_out_tok_s": round(raw_out_tok_s, 1),
+        "good_out_tok_s": round(good_out_tok_s, 1),
+        "usd_per_1m_good_out": round(usd_per_1m_good_out, 3),
+    }
+
+# 样例对比：假设 4 张 H100 (USD 2.8/卡/小时) 在 100 秒内完成压测
+sample = [
+    ReqTrace(True, 2000, 400, 620, 28, 55),
+    ReqTrace(True, 2200, 450, 980, 34, 70),
+    ReqTrace(True, 8000, 500, 2400, 38, 120),  # TTFT 超出 1500ms SLO，不计入 Goodput
+    ReqTrace(True, 1800, 380, 710, 31, 60),
+]
+print(summarize_goodput(sample, duration_sec=2.0, gpu_hourly_usd=2.8, num_gpus=4))
+```
+
+## 五、七大调优杠杆与尾延迟排障表
+
+| 调优手段 | 主攻指标 | 副作用 / 权衡 | 适用信号 |
 | --- | --- | --- | --- |
-| **Prefill** | 并行处理整个 prompt，一次算完 | **算力（compute-bound）** | TTFT |
-| **Decode** | 自回归逐个生成 token，每步读全部权重+KV | **访存带宽（memory-bound）** | TPOT |
+| **Chunked Prefill** | 降 **ITL P99 / TPOT 抖动** | 长请求 TTFT 略微增加 | 长 Prompt 进来时正在生成的用户集体卡顿 |
+| **Prefix Caching（APC / RadixAttention）** | 大幅降 **TTFT** 与 Prefill 算力 | 少量 KV 管理开销 | System Prompt / RAG / 多轮对话前缀重复 |
+| **PD 分离（Prefill/Decode Disaggregation）** | 同时稳 **TTFT + TPOT** | 需高速 KV 传输网络与调度复杂度 | 输入极长（>= 16K）且高并发在线集群 |
+| **权重量化（FP8 / AWQ W4A16）** | 提吞吐、降 **TPOT**、省显存 | 轻微精度风险（须跑业务门禁） | 显存不足或 Decode 带宽打满 |
+| **KV Cache 量化（FP8 KV）** | 翻倍最大并发、降排队 TTFT | 极长上下文细节召回略降 | KV Cache 使用率持续 > 85% 引发抢占 |
+| **张量并行 (TP) vs 数据并行 (DP)** | **TP 降单请求延迟**；**DP 提总吞吐** | TP 引入 AllReduce 通信损耗 | 单卡已满足延迟 SLO 时优先扩 DP 副本 |
+| **投机解码（EAGLE-3 / MTP / PLD）** | 降 **低并发 TPOT** | 高并发 compute-bound 时反而变慢 | 低并发实时交互、代码/RAG 高接受率 |
 
-理解这点才能解释很多现象：为什么长 prompt 拖慢首字（prefill 变长）、为什么 decode 阶段 GPU 算力利用率低（卡在读显存）、为什么 batching 对 decode 提升巨大（摊薄权重读取）。详见 [推理优化与部署](/inference/inference-optimization)。
+| 线上/压测异常现象 | 常见根因 | 关键监控指标 | 修复动作 |
+| --- | --- | --- | --- |
+| **TPOT 均值 25ms，但 ITL P99 飙到 1,800ms** | 未开 Chunked Prefill，一条 32K 新请求插队独占 GPU 做 Prefill | `num_prefill_tokens` 尖刺、GPU SM 突满 | 开启 `enable_chunked_prefill`，调小 `max_num_batched_tokens`（如 2048–4096） |
+| **压测跑到第 2 分钟延迟锯齿状暴涨** | KV Cache 打满触发 **Preemption（请求被逐出重算或 Swap 到 CPU）** | `num_preemptions_total`、`gpu_cache_usage_perc` | 调低 `max_num_seqs`、开启 FP8 KV Cache、提高 `gpu_memory_utilization` 或加卡 |
+| **同并发下压测吞吐虚高 3 倍，上线却崩了** | 用完全相同的固定 prompt 压测，100% 命中了 Prefix Cache | `prefix_cache_hit_rate` 压测 vs 线上对比 | 按真实流量前缀分布构造数据集（区分共享前缀 + 随机后缀） |
+| **离线批处理任务一跑，在线聊天 TTFT 超时** | 在线交互池与离线批量池混部，无优先级队列与配额隔离 | 按 `tenant / priority` 切片 TTFT | **物理/逻辑隔离在线池与离线池**，网关做令牌桶限流与准入控制 |
 
-## 二、核心指标详解 ★
+## 六、延伸阅读
 
-### 2.1 延迟类（用户体验）
+- [GPU 与硬件基础](/inference/gpu-hardware)：Roofline 拐点与硬件规格
+- [量化实战深入](/inference/quantization)：FP8 / AWQ / SmoothQuant / KV 量化
+- [投机解码详解](/inference/speculative-decoding)：EAGLE-3 / MTP / PLD 无损加速
+- [推理框架对比](/inference/serving-frameworks)：vLLM、SGLang 与 TensorRT-LLM 架构差异
+- [推理部署与成本治理高频问答](/interview/inference-cost-qna)：容量规划与成本面试深挖
 
-- **TTFT（Time To First Token，首 token 延迟）**：从请求发出到吐出第一个字。决定「体感响应速度」，聊天场景最敏感。主要受 prompt 长度、prefill 速度、排队时间影响。
-- **TPOT（Time Per Output Token）/ ITL（Inter-Token Latency）**：生成阶段每个 token 的间隔。决定「打字速度」。要求通常是**比人阅读速度快**即可（如 <50ms/token）。
-- **端到端延迟（E2E Latency）** = TTFT + TPOT × 输出 token 数。
-- **归一化延迟**：E2E / 输出长度，便于跨不同长度请求比较。
+## 七、高频面试追问
 
-### 2.2 吞吐类（系统效率）
+**Q1：同样加 1 倍 GPU（比如从 4 张 H100 变 8 张），应该把 `TP=4` 改成 `TP=8`，还是部署 `2 个 TP=4` 副本（DP=2）？**
+看你缺的是**单请求延迟**还是**集群总吞吐**。只要 `TP=4` 的单请求 TTFT/TPOT 已经满足业务 SLO，**一律优先扩成 `2 × TP=4`（DP=2）**——因为扩副本几乎是线性扩展吞吐且零额外跨卡同步；把 `TP=4` 拉到 `TP=8` 会把每层 `AllReduce` 通信开销放大、单卡矩阵变瘦降低计算效率，总吞吐往往远低于 2 倍，只在**单请求延迟不达标或单组显存装不下模型**时才增大 TP。
 
-- **Token 吞吐**：每秒生成的总 token 数（所有并发请求加总），衡量硬件利用效率。
-- **请求吞吐（QPS/RPS）**：每秒完成的请求数。
-- **并发数**：同时在处理的请求数。
+**Q2：压测时为什么必须用泊松到达（开环），而不能只测固定并发（闭环）？**
+固定并发压测中，客户端发完 64 个请求后必须等服务端返回才能发第 65 个；一旦服务端卡顿，客户端会自动“替你限流”，测不出队列积压效应（Coordinated Omission）。真实用户不会因为别人超时就停止点发送按钮，因此必须用开环泊松/突发到达模型才能准确测出**系统在哪个 RPS 发生排队雪崩**。
 
-### 2.3 goodput（有效吞吐）★
+**Q3：vLLM 日志里出现 `Swapped / Preempted requests` 飙升说明什么？怎么立刻缓解？**
+说明当前并发请求累计占用的 **KV Cache 物理块耗尽了 GPU 显存池**，调度器被迫暂停部分正在生成的请求，把它们的 KV Cache 丢弃（Recompute，后续重新 Prefill）或换出到 CPU 内存（Swap）。这会直接造成吞吐骤降和 P99 延迟毛刺。缓解顺序：1）调高 `gpu_memory_utilization`（如 `0.90–0.92`）；2）限制准入并发 `max_num_seqs`（宁可在队列等也别进批后反复重算）；3）开启 **FP8 KV Cache** 或限 `max_model_len`；4）横向扩容或 PD 分离。
 
-裸吞吐会骗人：把 batch 拉满吞吐很高，但每个请求都超了延迟 SLA，用户全跑了。**goodput = 满足延迟 SLA（如 TTFT<1s 且 TPOT<50ms）的请求所贡献的吞吐**。生产上真正要优化的是 goodput，不是峰值吞吐。
+**Q4：怎么防止自己做的压测对比“偏袒”某一个引擎（保证公平性）？**
+做到五对齐：1）同权重文件、同量化精度与 KV 精度；2）关闭或**同等开启** Prefix Caching、Chunked Prefill 与 Speculative Decoding；3）用同一份带真实长度分布与前缀结构的回放数据集；4）剔除 Warmup 期，验证两边**生成输出长度与质量（评测集）一致**（防止某引擎因提前吐 EOS 显得吞吐高）；5）对比 **Pareto 曲线与同 SLO 下的 Goodput**，而不是各自挑最有利的并发单点。
 
-## 三、延迟 vs 吞吐的权衡曲线 ★
-
-这是推理服务设计的核心矛盾：
-
-```
-吞吐 ↑
-  |          ___----  饱和（延迟开始暴涨）
-  |     __--
-  |   /  ← 甜点区（吞吐高且延迟可接受）
-  | /
-  +-------------------→ 并发/batch size
-```
-
-- **batch size / 并发增大** → 吞吐上升（权重读取被摊薄）、但排队和单请求延迟上升。
-- 存在一个**拐点**：超过后延迟急剧恶化而吞吐几乎不再涨。
-- 压测的目标就是**在满足 SLA 的前提下找到最大并发/batch**，即甜点区。
-
-**Continuous Batching（连续批处理）** 让不同长度的请求动态进出 batch，大幅提升 GPU 利用率，是 vLLM/SGLang 等框架吞吐高的关键（见 [推理框架对比](/inference/serving-frameworks)）。
-
-## 四、压测方法论
-
-### 4.1 明确目标与场景
-
-- **在线服务**：固定 SLA（TTFT/TPOT），压出最大 goodput 和支持的并发。
-- **离线批处理**：不看单请求延迟，压最大总吞吐 / 最低单 token 成本。
-
-### 4.2 控制变量
-
-压测结果强依赖这些参数，报告必须写清：
-
-- **输入/输出长度分布**：128→128、2048→256 等，长度差异对结果影响巨大。
-- **并发数 / 请求到达模式**：固定并发 vs 泊松到达（更贴近真实流量）。
-- **模型 + 精度 + 并行方式**：72B FP16 TP4 和 INT8 TP2 完全不可比。
-- **硬件**：卡型、卡数、互联。
-
-### 4.3 常用工具
-
-- **vLLM 自带 benchmark 脚本**（benchmark_serving/throughput）。
-- **LLMPerf**、**GenAI-Perf（NVIDIA）**、**locust** 等压测框架。
-- 关注输出：TTFT/TPOT 的 P50/P90/P99 分布，而非只看均值（长尾才是用户投诉来源）。
-
-### 4.4 报告怎么写
-
-一份可信的压测报告应包含：场景与 SLA、输入输出长度、并发梯度、TTFT/TPOT 分位数、吞吐、goodput、GPU 利用率与显存占用、成本（$/百万 token）。**只给一个「吞吐 X token/s」的数字是不合格的**。
-
-## 五、影响性能的关键因素与调优
-
-| 因素 | 影响 | 调优手段 |
-| --- | --- | --- |
-| Batch 策略 | 吞吐 | Continuous batching、动态 batch |
-| KV Cache 显存 | 最大并发 | PagedAttention、KV 量化、MQA/GQA/MLA |
-| 量化 | 吞吐/显存/精度 | W8A8、W4A16、KV Cache 量化（见 [量化实战](/inference/quantization)） |
-| 并行策略 | 延迟/吞吐 | TP 降延迟、PP/DP 提吞吐 |
-| 投机解码 | Decode 延迟 | 小模型草稿 + 大模型验证（见 [投机解码](/inference/speculative-decoding)） |
-| Prefill/Decode 分离 | 长尾延迟 | Disaggregated serving，两阶段各自扩缩 |
-| Chunked Prefill | TTFT 长尾 | 把长 prompt 的 prefill 切块，与 decode 交错，避免阻塞 |
-
-## 六、成本视角
-
-推理成本通常以 **$/百万 token** 或 **单请求成本** 衡量：
-
-- 成本 ≈ (GPU 单价/小时) / (每小时吞吐 token 数)。**提吞吐 = 降成本**。
-- 长上下文昂贵：prefill 算力随长度增长，KV Cache 随长度线性占显存。
-- 优化杠杆：量化提吞吐、连续批处理提利用率、缓存（Prefix Cache 复用系统提示）、模型路由（简单请求走小模型）。
-
-面试表达：**推理优化的终极目标是在满足延迟 SLA 的前提下，把单位 token 成本压到最低**。
-
-## 面试专项：压测报告与 goodput 门禁
-
-一份能经得起追问的压测报告，建议按下面模板写：
-
-| 模块 | 必写内容 | 常见坑 |
-| --- | --- | --- |
-| 场景 | 在线聊天、Agent 工具调用、RAG 问答、离线批处理 | 把离线吞吐当在线能力 |
-| SLA | TTFT、TPOT、E2E、错误率、超时阈值 | 只看平均值，不看 P95/P99 |
-| 数据 | 输入/输出长度分布、采样参数、是否流式 | 用固定短 prompt 冒充真实流量 |
-| 到达模式 | 固定并发、阶梯并发、泊松到达 | 忽略突发流量和排队时间 |
-| 结果 | throughput、goodput、TTFT/TPOT 分位数、GPU/KV 占用 | 只报 tokens/s |
-| 成本 | GPU 小时价、每小时有效 token、$/百万 token | 用超 SLA 吞吐算低成本 |
-
-**固定并发压测**适合找极限容量和甜点区；**泊松到达压测**更像真实在线流量，能暴露排队、长尾和突发抖动。上线门禁建议用 goodput：只有满足 SLA 的请求才算有效吞吐。这样能避免「吞吐提高了，但用户都在等」的假优化。
-
-排障时按阶段看：
-
-- TTFT 长尾：排队时间、长 prompt、prefill 阻塞、prefix cache 污染、批量任务挤占在线池。
-- TPOT 长尾：decode batch 过大、KV Cache 接近上限、显存带宽打满、量化 kernel 退化、输出长度异常。
-- 成本异常：模型路由失效、缓存命中率下降、prompt 版本变长、输出 token 失控、低优先级任务跑到高价模型。
-
-## 高频追问
-
-1. **评估 LLM 推理性能看哪些指标？** 延迟看 TTFT 和 TPOT/ITL，吞吐看 token/s 和 QPS，综合看 goodput（满足 SLA 的有效吞吐）。
-2. **TTFT 和 TPOT 分别由什么决定？** TTFT 由 prompt 长度+prefill 速度+排队决定；TPOT 由 decode 阶段访存带宽、batch、KV Cache 决定。
-3. **为什么吞吐和延迟矛盾？** batch 越大摊薄权重读取吞吐越高，但排队和单请求延迟上升；要在 SLA 内找最大 batch（甜点区）。
-4. **为什么要看 goodput 而不是裸吞吐？** 裸吞吐可能全是超时请求，goodput 只算满足延迟 SLA 的有效吞吐，更贴近业务价值。
-5. **Prefill 和 Decode 哪个是算力瓶颈、哪个是访存瓶颈？** Prefill 算力密集（compute-bound），Decode 访存密集（memory-bound），所以 batching 主要提升 decode。
-6. **压测报告要控制哪些变量？** 输入/输出长度、并发/到达模式、模型+精度+并行、硬件；只报一个吞吐数字不可信。
-7. **有哪些手段能同时提吞吐降成本？** 连续批处理、量化、PagedAttention/KV 量化、Prefix Cache 复用、Prefill/Decode 分离、模型路由。
+**Q5：为什么开启 `Chunked Prefill` 会改善 `ITL P99`，却可能让一条独立长请求的 `TTFT` 稍微变慢？**
+`Chunked Prefill` 把一条 16K 的长 Prompt 切成例如 4 个 4K 小块，每一拍与正在进行的 Decode 请求混合打包进同一个 batch。这样 Decode 用户不必苦等整条 16K 算完，**ITL P99 骤降**；但对那条 16K 长请求自身而言，它被分摊到 4 个迭代周期才完成首字计算（还要多读 3 次被混合的权重/中间态），因此单看它的 TTFT 会略微增加——这是典型的“保护全局尾延迟”的工程权衡。

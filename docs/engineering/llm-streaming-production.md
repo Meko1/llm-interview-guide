@@ -1,184 +1,285 @@
-# LLM 流式应用生产化：从首 Token 到可恢复会话
+---
+title: "LLM 流式传输、缓冲与指标埋点生产化"
+stageId: l2-foundation
+trackRole: deep-dive
+order: 212
+difficulty: 基础
+readingTime: 18 分钟
+updated: "2026-12"
+prerequisites:
+  - text: L1-03 第一次 API 调用与流式输出
+    link: /learn/l1-starter/03-first-api-streaming
+  - text: L2-05 从脚本到异步流式服务
+    link: /learn/l2-foundation/05-service-architecture
+outcomes:
+  - 能够按交互形态在 SSE、WebSocket、WebRTC 与 HTTP Chunked 之间做出合理选型
+  - 掌握 Nginx/反向代理防缓冲配置、微批 Chunk 聚合与有界背压队列实现
+  - 能够落地 Partial JSON 流式渲染、工具参数分片缓冲、取消传播与 TTFT/ITL 埋点
+---
 
-流式输出不是把上游的 chunk 原样转发给前端。一个能上线的大模型流式应用要处理连接生命周期、首 Token 延迟、客户端取消、断线恢复、工具调用事件、安全审核、计费与可观测性。它是大模型应用开发和系统设计面试里非常容易拉开差距的专题。
+# LLM 流式传输、缓冲与指标埋点生产化
 
-基础使用方式可先看 [LLM 应用开发实战](/engineering/llm-app-dev)。本页关注生产语义：当用户网络抖动、上游限流、输出中途失败或工具执行耗时很长时，系统还能否给出一致、可解释、可恢复的结果。
+> **定位与姊妹页分工**：本页专注**传输层与单流生产语义**——涵盖 **SSE vs WebSocket vs WebRTC** 协议选型、显式事件帧协议、微批 Chunk 缓冲、反向代理防缓冲配置（`X-Accel-Buffering: no`）、流式结构化增量 JSON（Partial JSON）与工具参数分片处理、客户端取消/背压治理，以及 **TTFT / ITL / TPOT** 指标埋点。跨节点无状态故障切换、多副本断线续传恢复、Redis Stream 游标治理与大规模会话韧性系统设计，请看姊妹页 [LLM 流式会话韧性与断线续传剧本](/interview/llm-streaming-session-resilience-playbook)。
 
-## 一、先定义体验与系统目标
+## 一、问题定义与 2025-2026 现状校准
 
-流式场景最关键的体验指标不是总耗时，而是 **TTFT（Time To First Token）**：用户从发送到看到第一个可展示内容的时间。总生成时间由模型 decode、输出长度和网络共同决定；但如果 TTFT 很差，用户会先认为系统卡住。
+自回归推理逐 Token 输出，一条 600 Token 的回答总耗时常在 8 至 20 秒。若采用非流式阻塞等待，用户会在第 3 秒开始怀疑页面卡死，同时触发网关默认超时。**流式输出的本质不是加速总计算量，而是把用户体感等待从“总生成时长”压缩到 TTFT（Time To First Token），并让连接生命周期显式可控。**
 
-设计前先澄清五个问题：
+2025 至 2026 年，生产流式架构已形成四项明确校准：
 
-1. 是纯文本聊天，还是包含引用、图片、工具调用和结构化字段？
-2. 是否需要浏览器断线后继续看同一答案？允许重放多少历史？
-3. 用户点击停止后，是否必须取消上游推理以节约成本？
-4. 内容审核是首 token 前阻断、流中检测，还是完成后标记？
-5. 是否需要把流中的 token、工具调用和最终消息写入会话审计？
+1. **SSE 仍是文本与 Agent 事件流默认首选**：相比早期盲目上 WebSocket，如今文本问答、Reasoning 思考过程展示、工具状态推送及 MCP Streamable HTTP 普遍采用 `POST` 提交 + **SSE（`text/event-stream`）** 推送 + 独立 `POST /cancel` 控制面，天然兼容现有 HTTP/2 网关、鉴权与审计。
+2. **WebRTC 接管实时多模态语音/视频流**：全双工语音对话要求端到端延迟 `< 300 - 500 ms`，基于 TCP 的 WebSocket 在弱网丢包时会触发队头阻塞（HOL Blocking）；实时语音 API 普遍切向 WebRTC（UDP + ICE + Opus/SRTP）。
+3. **不要逐 Token 裸发网络包**：高速推理引擎（80 至 200+ tokens/s）若每 Token 触发一次 TCP flush 与 React 重渲染，会打满浏览器主线程并放大帧头开销。生产标准是 **20 至 80 ms 微批聚合（Micro-batching）**。
+4. **结构化流式必须“展示乐观、执行严格”**：正文 UI 字段可用增量 Partial JSON 解析提前渲染，但 `tool_call` 参数必须缓冲完整并通过 Schema 与权限校验后才可执行。
 
-不同答案决定协议和状态机。不要在需求未明确时就说“用 WebSocket”。
+## 二、核心机制、架构与选型对比
 
-## 二、SSE、WebSocket 与 HTTP Chunked 如何选
+### 2.1 传输协议横向对比：SSE vs WebSocket vs WebRTC vs HTTP Chunked
 
-| 协议 | 适合 | 优点 | 边界 |
+| 维度 | SSE (HTTP/2 优先) | WebSocket | WebRTC (Media/DataChannel) | HTTP Chunked (NDJSON) |
+| --- | --- | --- | --- | --- |
+| 通信方向 | 服务端单向推送（上行走 HTTP） | 全双工双向 | 全双工双向（媒体 + 数据） | 服务端单向推送 |
+| 底层传输 | TCP（HTTP/1.1 或 HTTP/2） | TCP（Upgrade 握手） | UDP（DTLS/SRTP/SCTP） | TCP |
+| 建连握手 RTT | 1 - 2 | 2 - 3 | 3 - 5 (含 ICE/STUN) | 1 - 2 |
+| 浏览器同域并发上限 | HTTP/1.1 为 6 / HTTP/2 为 100+ | 无 6 连接限制 | 受 ICE 端口与终端算力限制 | 同 SSE |
+| 弱网队头阻塞 | 有（TCP 层） | 有（TCP 层） | 可规避（非可靠/部分可靠通道） | 有（TCP 层） |
+| 断线重连语义 | 原生 `EventSource` + `Last-Event-ID` | 需自建心跳与序号重传 | ICE Restart + 媒体抖动缓冲 | 需完全自建 |
+| 代理与网关穿透 | 极佳（标准 HTTP，需关缓冲） | 中（需长连接 Upgrade 支持） | 较差（企业防火墙常需 TURN） | 极佳 |
+| 最佳适用场景 | 聊天、RAG 引用、Agent 进度流 | 协同编辑、高频双向控制指令 | 实时语音/视频多模态低延迟通话 | 服务间内部转发、批量导出 |
+
+### 2.2 显式版本化事件协议与流生命周期状态机
+
+禁止向前端裸透传上游厂商的原始文本 chunk。应用网关应统一收敛为带 `seq`（对应 SSE `id`）的版本化事件协议，将正文、思考态、工具进度、引用与计费解耦：
+
+```text
+event: message.start     | id: 1 | data: {"v":1,"stream_id":"s_123","message_id":"m_456","model":"primary"}
+event: message.delta     | id: 2 | data: {"seq":2,"channel":"answer","text":"首先，我们需要核对"}
+event: tool.status       | id: 3 | data: {"seq":3,"call_id":"tc_9","tool":"query_policy","status":"running"}
+event: citation          | id: 4 | data: {"seq":4,"items":[{"doc_id":"doc_88","title":"差旅报销规范"}]}
+event: message.completed | id: 5 | data: {"seq":5,"finish_reason":"stop","usage":{"input_tokens":812,"output_tokens":265}}
+```
+
+单条流在服务端对应确定性状态机（若已落盘 `completed` 则完成优先；在此前收到显式取消则 `cancelled` 优先）：
+
+```text
+created -> queued -> connecting -> generating <--> tool_waiting -> (completed | cancelled | failed)
+```
+
+**关键工程区分**：浏览器 TCP 断开只说明**下行消费者暂时消失**（可能是地铁切网），并不等价于**用户点击了停止按钮**。高价值任务应区分“断连宽限期（如 5 至 15 秒等待重连）”与“显式业务取消（立刻 `abort` 上游推理以止损）”。跨节点重连存储设计见姊妹页。
+
+### 2.3 核心延迟与可靠性指标 SLO 参考
+
+| 指标 | 精确定义 | 聊天交互参考 SLO (P95) | 异常时优先排查层 |
+| --- | --- | ---: | --- |
+| **TTFT** | 收到请求到发出首个可见正文 Delta 的耗时 | $\le 1,200$ ms | 排队、RAG 检索、Prefill 长度、代理缓冲 |
+| **ITL** (Inter-Token Latency) | 相邻两个输出 Token 到达的时间间隔 | $\le 80$ ms | GPU 批处理抢占、网络抖动、微批窗口过大 |
+| **TPOT** (Time Per Output Token) | `(总生成耗时 - TTFT) / (输出 Token 数 - 1)` | $\le 45$ ms | 模型 Decode 吞吐、KV Cache 显存换出 |
+| **Cancel Propagation** | 收到 `/cancel` 到中止上游连接耗时 | $\le 200$ ms | 协程取消信号未透传到 HTTP Client |
+| **Mid-Stream Failure Rate** | 已发首包但未达 `completed`/`cancelled` 占比 | $\le 0.3$% | 上游超时、代理 `read_timeout`、OOM |
+| **Backpressure Pause Rate** | 触发单连接有界队列满阈值的流占比 | $\le 1.0$% | 弱网慢客户端、前端主线程渲染阻塞 |
+
+## 三、可运行配置与代码样例
+
+### 3.1 反向代理（Nginx）防缓冲最小安全配置
+
+线上 50% 以上的“本地是流式、上线变一次性整段吐出”都源于反向代理或 CDN 缓冲与压缩：
+
+```nginx
+location /api/v1/streams/ {
+    proxy_pass http://llm_gateway_upstream;
+    proxy_http_version 1.1;
+    proxy_set_header Connection "";           # 启用 keepalive 且禁止误传 close
+
+    proxy_buffering off;                      # 关闭 Nginx 响应体缓冲
+    proxy_cache off;                          # 禁止缓存流式响应
+    gzip off;                                 # 禁止 gzip 攒满压缩块再 flush
+    chunked_transfer_encoding on;
+
+    add_header Cache-Control "no-cache, no-transform" always;
+    add_header X-Accel-Buffering "no" always; # 通知上游/多层 Nginx 透传禁缓冲
+
+    proxy_connect_timeout 5s;
+    proxy_read_timeout 180s;                  # 必须大于服务端心跳间隔与长思考时间
+    proxy_send_timeout 60s;
+}
+```
+
+### 3.2 Python 异步微批聚合、有界背压、取消传播与 Partial JSON / Tool 缓冲
+
+以下脚本零外部依赖，可直接运行，演示服务端如何同时完成 **TTFT/ITL/TPOT 埋点、50ms 微批聚合、有界队列背压、心跳保活、显式取消、`tool_call` 参数严格缓冲以及 Partial JSON 乐观字段提取**。
+
+```python
+from __future__ import annotations
+
+import asyncio, json, re, time
+from dataclasses import dataclass, field
+from typing import AsyncIterator
+
+
+@dataclass
+class StreamMetrics:
+    started_at: float = field(default_factory=time.perf_counter)
+    first_at: float | None = None
+    last_at: float | None = None
+    tokens: int = 0
+    itls: list[float] = field(default_factory=list)
+    bp_waits: int = 0
+
+    def record(self) -> None:
+        now = time.perf_counter()
+        self.tokens += 1
+        if self.first_at is None:
+            self.first_at = now
+        elif self.last_at is not None:
+            self.itls.append((now - self.last_at) * 1000)
+        self.last_at = now
+
+    def summary(self) -> dict[str, float | int]:
+        ttft = (self.first_at - self.started_at) * 1000 if self.first_at else -1.0
+        tpot = ((self.last_at - self.first_at) * 1000) / max(self.tokens - 1, 1) if self.first_at and self.last_at else 0.0
+        p95 = sorted(self.itls)[int(0.95 * (len(self.itls) - 1))] if self.itls else 0.0
+        return {"tokens": self.tokens, "ttft_ms": round(ttft, 2), "tpot_ms": round(tpot, 2), "itl_p95_ms": round(p95, 2), "bp_waits": self.bp_waits}
+
+
+def extract_partial_string_field(buf: str, key: str) -> str | None:
+    """乐观提取未闭合 JSON 中的字符串字段，仅用于 UI 预览渲染。"""
+    m = re.search(rf'"{re.escape(key)}"\s*:\s*"((?:[^"\\]|\\.)*)', buf)
+    if not m:
+        return None
+    raw = re.sub(r"\\(?:u[0-9a-fA-F]{0,3})?$", "", m.group(1))
+    try:
+        return json.loads(f'"{raw}"')
+    except json.JSONDecodeError:
+        return raw
+
+
+async def sse_stream_adapter(
+    upstream: AsyncIterator[dict], cancel_event: asyncio.Event,
+    flush_s: float = 0.05, max_batch: int = 8, heartbeat_s: float = 15.0, maxsize: int = 32,
+) -> AsyncIterator[str]:
+    metrics, q = StreamMetrics(), asyncio.Queue(maxsize=maxsize)
+    tool_bufs: dict[str, list[str]] = {}
+    batch: list[str] = []
+    seq, last_flush, last_emit = 0, time.perf_counter(), time.perf_counter()
+
+    async def producer() -> None:
+        try:
+            async for item in upstream:
+                if cancel_event.is_set():
+                    break
+                if q.full():
+                    metrics.bp_waits += 1
+                await q.put(item)  # 有界队列：慢客户端自动反压上游读取
+        finally:
+            await q.put(None)
+
+    def frame(event: str, payload: dict) -> str:
+        nonlocal seq, last_emit
+        seq += 1
+        last_emit = time.perf_counter()
+        return f"event: {event}\nid: {seq}\ndata: {json.dumps({'seq': seq, **payload}, ensure_ascii=False)}\n\n"
+
+    prod = asyncio.create_task(producer())
+    try:
+        while not cancel_event.is_set():
+            try:
+                item = await asyncio.wait_for(q.get(), timeout=flush_s if batch else heartbeat_s)
+            except asyncio.TimeoutError:
+                now = time.perf_counter()
+                if batch:
+                    yield frame("message.delta", {"text": "".join(batch)})
+                    batch.clear(); last_flush = now
+                elif now - last_emit >= heartbeat_s:
+                    last_emit = now; yield ": keep-alive\n\n"
+                continue
+            if item is None:
+                if batch:
+                    yield frame("message.delta", {"text": "".join(batch)})
+                yield frame("message.completed", {"finish_reason": "stop", "metrics": metrics.summary()})
+                return
+            if item["type"] == "text":
+                metrics.record(); batch.append(item["delta"])
+                if len(batch) >= max_batch or (time.perf_counter() - last_flush) >= flush_s:
+                    yield frame("message.delta", {"text": "".join(batch)})
+                    batch.clear(); last_flush = time.perf_counter()
+            elif item["type"] == "tool_delta":
+                tool_bufs.setdefault(item["call_id"], []).append(item["delta"])
+            elif item["type"] == "tool_done":
+                # 严禁在 tool_delta 阶段执行工具；收齐并解析完整 JSON 后再触发校验
+                yield frame("tool.ready", {"call_id": item["call_id"], "args": json.loads("".join(tool_bufs.pop(item["call_id"], [])))})
+        yield frame("message.cancelled", {"metrics": metrics.summary()})
+    finally:
+        prod.cancel()
+        await asyncio.gather(prod, return_exceptions=True)
+
+
+async def _mock_upstream() -> AsyncIterator[dict]:
+    await asyncio.sleep(0.06)
+    for tok in ["首", "先", "，", "核", "对", "订", "单", "状", "态", "。"]:
+        await asyncio.sleep(0.015); yield {"type": "text", "delta": tok}
+    for part in ['{"order_', 'id": "ORD-77"}']:
+        yield {"type": "tool_delta", "call_id": "tc_1", "delta": part}
+    yield {"type": "tool_done", "call_id": "tc_1"}
+
+
+if __name__ == "__main__":
+    async def _run() -> None:
+        async for f in sse_stream_adapter(_mock_upstream(), asyncio.Event(), flush_s=0.04, max_batch=4):
+            print(f, end="")
+        print("PARTIAL:", extract_partial_string_field('{"title":"复盘","summary":"收入同比增', "summary"))
+    asyncio.run(_run())
+```
+
+## 四、生产踩坑与线上排障清单
+
+| 线上现象 | 常见根因 | 关键观测指标 | 最小侵入修复 |
 | --- | --- | --- | --- |
-| SSE | 服务端单向持续推送聊天文本 | 浏览器原生支持、HTTP 语义简单、自动重连友好 | 客户端上行仍走普通 HTTP；二进制不方便 |
-| WebSocket | 双向实时协作、语音、频繁中断控制 | 全双工、事件统一 | 网关、心跳、重连和状态治理更复杂 |
-| HTTP chunked | 服务间转发或简单下载式流 | 实现直接 | 浏览器事件语义、重连 cursor 需要自己补 |
+| 本地逐字流式，上线后卡 10 秒一次性整段出现 | Nginx `proxy_buffering` 默认开启、CDN 启用响应缓冲或开启 `gzip` 压缩 | 网关发出首包 vs 浏览器收到首包时间差 | 关闭 `proxy_buffering` 与 `gzip`，响应头加 `X-Accel-Buffering: no` 与 `Cache-Control: no-transform` |
+| 用户同时开 7 个浏览器标签页后全站 API 卡死 | 站点仍跑在 HTTP/1.1，SSE 长连接占满浏览器同域 6 连接上限 | `http.protocol_version`、`pending_request_time` | 入口全量升级 HTTP/2（多路复用），或用 `BroadcastChannel` 跨标签共享单连接 |
+| 弱网/后台手机端挂起导致网关 Pod OOM | 未对单连接写缓冲设上限，高速上游 Token 在内存无限堆积 | `process.resident_memory_bytes`、`queue.depth_max` | 使用有界 `Queue(maxsize=N)` 施加背压，写超时断开下行并转短期事件缓冲 |
+| 模型思考 65 秒期间 SSE 连接被 LB 静默掐断 | ALB / Nginx 默认 `idle_timeout` 为 60 秒且期间无下行字节 | `sse.eof_without_terminal_event_rate` | 每 15 秒发送 `: keep-alive\n\n` SSE 注释心跳帧，同时把代理读超时调至 180s+ |
+| 用户点击“停止生成”，月底账单却按完整回复扣费 | 只关闭了前端 `EventSource`，后端未向下游 HTTP Client 传播 cancel/abort | `cancel_to_upstream_abort_ms`、`post_cancel_tokens` | 显式 `/cancel` 接口触发 `cancel_event` 并关闭上游连接；审计上游是否支持强中断 |
+| 流式工具调用提前报错或执行了不完整参数 | 收到第 1 个 `tool_call` delta 就反序列化调用业务 API | `tool.json_parse_error_rate` | 按 `call_id` 累加分片，仅在 `finish_reason == "tool_calls"` 或 `tool_done` 后校验并执行 |
+| 高危敏感词已先闪现在用户屏幕上 0.5 秒才被撤回 | 逐 Token 即时输出叠加异步流中审核，必然存在展示先于拦截的窗口 | `safety.mid_stream_redact_count` | 高合规场景改为按**句子/子句边界缓冲审核**再 flush，以 200 至 500 ms TTFT 换取零闪现 |
 
-典型聊天产品优先选 **SSE + 独立取消接口**：发送消息用 `POST /messages`，服务器返回 `stream_id`；前端用 `GET /streams/{stream_id}` 接收事件；停止时调用 `POST /streams/{stream_id}/cancel`。这样鉴权、审计和重试与普通 HTTP 更一致。真正需要客户端持续上行事件时再使用 WebSocket。
+::: details 进阶深挖：Partial JSON 乐观渲染与流中安全审核的延迟权衡
+1. **Partial JSON 渲染的“防闪烁”纪律**：使用增量 JSON 解析器（如 `partial-json`、`best-effort-json-parser` 或 Vercel AI SDK `streamObject`）时，只适合对**追加型文本字段**（`title`、`summary`、`markdown_body`）做边收边渲染。对于**离散控制字段**（`severity`、`approve_button_enabled`、`chart_numeric_value`），必须在字段值闭合（收到后续 `,` 或 `}`）后才更新 UI，避免 `"1000"` 先被渲染成 `"1"` 再跳变成 `"1000"` 误导用户。
+2. **流中安全审核三档缓冲策略**：
+   - **极速档（普通消费问答）**：立即吐出微批 Token，后台滑动窗口检测，命中时发 `event: message.redacted` 覆盖前端已渲染内容。TTFT 增量 `0 ms`，但存在短暂闪现窗口。
+   - **平衡档（企业内部助手）**：按句末标点（句号、问号、分号或换行符）或每 32 至 48 字符切句缓冲，整句过轻量分类器后放行。TTFT 增量约 `250 - 600 ms`，显著降低闪现概率。
+   - **严控档（金融投顾/对外法务）**：全量生成并完成合规规则 + 审核模型复核后一次性展示，或仅流式展示“正在检索/正在合规复核”进度事件。
+3. **浏览器原生 `EventSource` 的局限**：原生 `EventSource` 仅支持 `GET` 且无法自定义 `Authorization` 请求头。生产常见两种解法：一是 `POST /messages`（带 Bearer Token 与 `idempotency_key`）返回 `stream_id`，再以 `fetch()` + `ReadableStream` 读取 POST/GET SSE 流；二是颁发短有效期单次签名 ticket 给 `GET /streams/{stream_id}`。
+:::
 
-## 三、不要只传文本：设计显式事件协议
+## 五、延伸阅读与关联实验
 
-不要让前端猜测某段字符串是正文、引用还是报错。建议服务端向前端发送带版本的事件：
+- [LLM 流式会话韧性与断线续传剧本](/interview/llm-streaming-session-resilience-playbook)：姊妹页——跨节点重连、Redis Stream 游标与并发竞态系统设计
+- [L1-03 第一次 API 调用与流式输出](/learn/l1-starter/03-first-api-streaming)：SSE 流式基础上手
+- [L2-05 从脚本到异步流式服务](/learn/l2-foundation/05-service-architecture)：异步 FastAPI 服务化架构
+- [LLM 应用开发全栈工程实践](/engineering/llm-app-dev)：幂等、重试、降级与多层缓存全景
+- [结构化输出与约束解码工程详解](/engineering/structured-output)：Schema 契约与约束解码原理
+- [模型网关与多模型路由](/engineering/llm-gateway)：上游多厂商流式转发与配额治理
+- [推理优化](/inference/inference-optimization)：影响 TTFT 与 TPOT 的 Continuous Batching 与 PagedAttention
 
-```text
-event: message.start
-data: {"stream_id":"s_123","message_id":"m_456","model":"primary"}
+## 六、高频面试追问
 
-event: message.delta
-id: 17
-data: {"text":"首先，","seq":17}
+**Q1：做 AI 聊天应用，SSE、WebSocket 和 WebRTC 怎么选？**
+按交互方向与延迟预算选：文本聊天、RAG 引用与 Agent 状态推送本质是“低频上行 + 持续下行”，优先选 **SSE（基于 HTTP/2）+ 独立 HTTP 取消接口**，最契合现有鉴权、审计与负载均衡；只有需要高频双向实时交互（如协同画布、边生成边频繁注入控制指令）时再选 WebSocket；如果是端到端 `< 500 ms` 的实时全双工语音/视频对话，选基于 UDP 的 **WebRTC** 规避 TCP 队头阻塞。
 
-event: tool.status
-data: {"tool":"search","status":"running"}
+**Q2：为什么本地跑流式很丝滑，一上生产就变成等十几秒一次性全部吐出？**
+绝大多数是中间代理层缓冲了响应体。逐跳排查：Nginx 是否开启 `proxy_buffering` 或 `gzip`（需关闭并下发 `X-Accel-Buffering: no` 与 `Cache-Control: no-transform`）；CDN / WAF 是否在做整包安全扫描；应用框架是否误把中间步骤写成了收集完整字符串的同步包装（例如未实现流式迭代的中间件）。
 
-event: citation
-data: {"items":[{"doc_id":"d_9","span":[3,18]}]}
+**Q3：为什么不建议收到一个 Token 就立刻发一个 SSE 包？**
+在 100+ tokens/s 的推理速度下，逐 Token 发包会放大 HTTP/SSE 帧头开销、频繁触发系统调用与前端 DOM/Markdown 全量重排，导致手机端发烫卡顿。按 `20 - 80 ms` 或 `4 - 8` 个 Token 做微批聚合，人眼几乎感知不到延迟增加，却能把网络包与前端渲染次数压低 4 至 8 倍。
 
-event: message.completed
-data: {"finish_reason":"stop","usage":{"input_tokens":812,"output_tokens":265}}
-```
+**Q4：TTFT、ITL 和 TPOT 分别衡量什么？TTFT 突然升高怎么排查？**
+TTFT 是首 Token 延迟（决定“是不是卡住了”），ITL 是相邻两 Token 到达间隔（决定“有没有一顿一顿的卡顿”），TPOT 是平均每输出 Token 耗时（衡量整体阅读流速）。TTFT 升高按 Trace 分段拆解：入口排队（看并发限流）-> 预处理/RAG 检索（看向量库与重排耗时）-> 上游建连与 Prefill（看输入长度与 Prefix Cache 命中率）-> 代理层是否发生缓冲。
 
-`stream_id` 关联一次生成，`message_id` 表示持久化的会话消息，`seq` 或 SSE `id` 支撑断线续传。事件应是追加式：前端只需按序应用，而不是等待一次“最终 JSON”。对 tool call 参数 delta，必须先缓冲、完成 schema 校验后才真正执行，不能收到半截 JSON 就调用支付、发信或写库。
+**Q5：客户端 SSE 断连时，应该立刻取消上游大模型推理吗？**
+不应该一刀切。把**网络被动断连**和**用户主动取消**区分开：如果是用户点击“停止生成”，必须通过幂等 `/cancel` 接口立即向上游传播中止信号释放算力与费用；如果是 TCP 意外断开，可能只是移动网络切换，对高价值长任务可设 5 至 15 秒宽限期并缓冲事件供 `Last-Event-ID` 续传，超期无人重连再取消。
 
-## 四、流式状态机：生命周期必须可追踪
+**Q6：流式输出 JSON 或 Tool Call 时，前端和后端分别怎么处理？**
+原则是**展示乐观、执行严格**。前端展示类文本字段可以用 Partial JSON 解析器边收边渲染，但数字、枚举和按钮状态等离散字段需等闭合后再更新；后端的 `tool_call` 参数在流中是碎片 delta，必须按 `call_id` 完整拼接，直到收到结束标志并通过 JSON Schema、权限范围与幂等键校验后，才能触发真实工具执行。
 
-```text
-created -> queued -> connecting -> generating -> tool_waiting
-                                      |               |
-                                      +-----> completed
-                                      +-----> cancelled
-                                      +-----> failed
-```
-
-每次状态转换写入 `stream_id`、时间、原因、上游 request id 与 trace id。状态机的价值是防止并发竞态：例如用户取消与模型恰好完成同时发生，最终状态只能按明确规则落在 `cancelled` 或 `completed`，不能既计费成功又向用户显示“已取消”。
-
-推荐策略：一旦已经持久化 `message.completed`，完成状态优先；在此之前收到有效取消，取消优先，并记录已生成 token 数。对外错误码还要区分“用户主动停止”“客户端断连”“上游超时”“内容安全拦截”和“服务内部故障”。
-
-## 五、取消不是关闭浏览器标签那么简单
-
-用户断开 SSE 连接只说明**下行消费者消失**，不一定说明用户不再需要结果：网络重连时可能还要恢复。因此把“客户端断连”和“业务取消”分开。
-
-显式取消应沿链路传播：前端取消请求 -> 应用层标记 cancel token -> 停止从模型 SDK 读取 -> 关闭/abort 上游 HTTP 请求 -> 停止尚未开始的工具任务 -> 释放队列和并发槽位。若上游 API 不支持强取消，仍应停止下游读取并记录“可能已产生上游费用”。
-
-取消接口必须幂等。用户连点、浏览器重试、负载均衡重放都不应产生多次取消副作用；可用 `stream_id + actor_id` 做权限校验，用状态机 compare-and-set 保证只发生一次有效转换。
-
-## 六、断线续传与幂等提交
-
-浏览器网络抖动时，最差体验是重新发起同一提问，得到两份答案并消耗两次 token。应分别解决两种问题：
-
-- **消息提交幂等**：客户端为 `POST /messages` 带 `idempotency_key`。服务端以用户、会话和 key 去重，重复请求返回原 `stream_id`。
-- **流事件恢复**：前端保存最后收到的 `seq`，重连带 `Last-Event-ID` 或 `after_seq`；服务端从事件存储或短期 buffer 重放缺失片段，再继续 live stream。
-
-事件存储不一定要永久保存每个 token。常见折中是：Redis Stream/内存 ring buffer 保留短窗口用于重连；最终完整消息和审计摘要落数据库。窗口过期时返回明确的“无法续传”，前端改为获取已持久化的最终/部分消息，而不是静默从头重复生成。
-
-## 七、背压、排队与慢客户端
-
-上游模型可能每秒产生 token，前端也可能因弱网或后台标签页消费很慢。如果应用无限制累积 delta，就会出现单个连接占满内存、拖垮 event loop 的问题。
-
-背压策略从轻到重：
-
-1. 小窗口聚合：按 20 至 100ms 或若干 token 合并再发，降低 frame 和 DOM 更新次数。
-2. 有界缓冲：每个 stream 限制未发送字节数，超过阈值暂停上游读取或转为持久化。
-3. 并发与队列：按租户/用户限制 in-flight stream，排队请求提供排队位置或快速失败。
-4. 慢客户端策略：超过心跳/写超时则断开下行，保留任务供短期恢复，或在预算策略下显式取消。
-
-不要把“流式”误解为“每个 token 都必须立即发一次网络包”。面试中说明微批聚合是体验、吞吐和成本之间的折中，会很加分。
-
-## 八、工具调用与流中结构化内容
-
-Agent 场景会混合文本、思考状态、tool call、工具结果和最终回答。协议层应区分“给用户展示的 text delta”和“供系统执行的 tool arguments”。
-
-安全原则：模型产生的 tool call 只是**建议**。执行前必须完成 schema 校验、身份与权限校验、参数范围校验、幂等键校验和高风险操作的人类确认。对于写操作，应把“计划展示”和“真正执行”拆成两个事件，不能因为模型开始流式输出就不可逆地操作外部系统。
-
-工具很慢时，不要让 UI 沉默。发出 `tool.status=running`，但不要暴露内部敏感参数、密钥或完整推理内容。工具失败应有结构化结果，让模型决定重试、换工具或向用户解释，不应把原始 stack trace 流到浏览器。
-
-## 九、流式安全、审核与数据治理
-
-流式输出使“最终完成后再审核”变得不够。可采用分层策略：
-
-- 输入侧：认证、频率限制、敏感数据识别、Prompt 注入检测。
-- 上游前：按租户、模型和数据级别做路由，避免敏感上下文走错模型通道。
-- 流中：对累计片段或句子边界做风险检测，命中时停止继续展示并转换为安全回复。
-- 落盘前：脱敏、审计字段最小化、按数据等级配置留存期限。
-
-流中审核一定存在“已展示少量内容再截断”的窗口。高风险行业可选择先缓冲到句子/段落边界再展示，牺牲 TTFT 换取更高控制力。回答设计题时要把这项业务权衡讲清楚。
-
-## 十、可观测性：从一次坏体验回到根因
-
-每个请求至少关联 `request_id`、`trace_id`、`conversation_id`、`stream_id`、用户/租户、模型版本、prompt 版本和上游 request id。建议关键指标：
-
-| 指标 | 用途 |
-| --- | --- |
-| P50/P95 TTFT | 定位排队、网关、prefill 或上游首包变慢 |
-| tokens/s 与总时长 | 区分 decode 慢、输出长和网络慢 |
-| cancel rate / disconnect rate | 识别体验差、前端异常或预算策略问题 |
-| resume success rate | 验证断线恢复设计是否真的可用 |
-| finish reason 分布 | 发现 length 截断、内容拦截、工具失败 |
-| 每 stream token/成本 | 防循环调用、做租户预算和计费对账 |
-
-日志不能默认保存全部 prompt 和输出。生产系统应以 trace 元数据、哈希、脱敏片段和受控采样为主，严格区分调试权限与业务访问权限。
-
-## 十一、故障演练清单
-
-1. 上游在首 token 前返回 429：前端收到可重试的结构化错误，不能留下半条空消息。
-2. 上游生成到一半断开：持久化 partial 状态，事件发出 `message.failed`，不可伪装成完成。
-3. 用户取消与模型完成并发：状态机只能得到一个最终状态，计费和 UI 一致。
-4. 前端断网 10 秒后恢复：使用 `after_seq` 补齐，不重复模型调用。
-5. 工具参数只生成半段 JSON：不执行，等 `tool.call.completed` 后校验。
-6. 慢客户端长期不读：有界 buffer 生效，不让单连接拖垮服务。
-
-这些演练应自动化到集成测试或压测脚本里。只有“正常链路能流出来”不叫生产可用。
-
-## 十二、系统设计回答框架
-
-被问“设计一个企业聊天助手的流式接口”时，可按以下顺序回答：
-
-1. 澄清并发、TTFT、是否支持续传、工具与合规等级。
-2. 对外采用 `POST` 创建消息、SSE 拉取事件、独立取消接口；定义版本化事件协议。
-3. 用 `stream_id` 状态机治理 queued/generating/tool/completed/cancelled/failed。
-4. 用 idempotency key 防重复提交，用 `Last-Event-ID` 或 `after_seq` 重放短期事件。
-5. 向上游传播 timeout 与 cancellation；对慢客户端做有界缓冲、微批聚合和并发队列。
-6. 将文本展示、tool 计划、真实执行和审计事件分离；高风险操作必须经策略层确认。
-7. 以 TTFT、tokens/s、完成原因、恢复率、取消率和成本建立 trace 与告警。
-
-## 十三、面试高频问答
-
-### Q1：SSE 断开时要不要立刻取消模型？
-
-不应默认取消。断连可能只是网络抖动，系统可保留短期事件以支持恢复；用户点击停止或达到预算/超时才是业务取消。资源紧张时可配置断连宽限期，超期后再取消。
-
-### Q2：为什么需要事件序号，只有 `stream_id` 不够吗？
-
-`stream_id` 标识哪一条流，序号标识已经消费到哪里。没有序号无法准确重放、去重和处理乱序/重复投递，也无法把“重连后继续”做成可验证的协议。
-
-### Q3：客户端重试 POST 如何避免重复扣费？
-
-使用幂等键，将同一用户/会话/键映射到唯一创建结果；服务端在事务或原子存储中先占位再创建 stream，重复请求返回原结果。不能依赖前端“保证只点一次”。
-
-### Q4：TTFT 高怎么排查？
-
-按 trace 分解排队时间、网关路由、RAG/工具预处理、上游连接、prefill 和首个下行事件。不同阶段对应不同解法：排队看并发和配额，prefill 看 prompt 长度与 prefix cache，上游看模型路由和网络。
-
-### Q5：流式内容审核会不会伤害体验？
-
-会存在权衡。逐 token 审核延迟低但可能有少量内容先显示；句子/段落缓冲更安全但增加 TTFT。按风险等级分层，明确哪些场景宁可慢也不能早泄露，才是工程化答案。
-
-### Q6：如何保证工具调用在流式下安全？
-
-将模型输出当作不可信意图；工具参数收齐后做 schema、权限、范围、幂等和策略校验，写操作走确认或事务边界。文本流和执行流分离，绝不因为半截参数就调用外部系统。
-
-## 十四、可直接复述的收束答案
-
-> 我会把流式聊天设计成事件驱动的可恢复状态机，而不是模型 chunk 的透传。外部用幂等 POST 创建消息、SSE 接收带序号事件、独立接口取消；内部用 `stream_id` 追踪排队、生成、工具、完成和失败。断线和取消分开处理，短期 buffer 支持按序重放，慢客户端使用有界缓冲和微批聚合。工具调用先缓冲并校验再执行，流中审核按业务风险选择 token 或句子级策略。最后通过 TTFT、tokens/s、恢复率、finish reason 和成本 trace 形成可运营闭环。
+**Q7：慢客户端长期不消费 SSE 数据，如何防止拖垮整个网关服务？**
+为每条流配置**有界内存缓冲队列**（禁止无界 `list` 累积）。队列到达高水位时暂停读取上游流（反压）；若下游 TCP 写超时超过阈值（如 10 秒）仍无进展，主动断开该下行连接，按策略把生成结果转为短期持久化供重连拉取，或触发预算取消，避免单条慢连接把 Pod 内存打爆。

@@ -1,144 +1,256 @@
-# Spring AI 基础与面试题
+---
+title: "Spring AI 1.0+ 企业级 Java 接入架构"
+stageId: l3-advanced
+trackRole: deep-dive
+order: 209
+difficulty: 进阶
+readingTime: 18 分钟
+updated: "2026-12"
+prerequisites:
+  - text: L2-05 从脚本到异步流式服务
+    link: /learn/l2-foundation/05-service-architecture
+  - text: L3-04 Tool Calling、MCP 与 A2A
+    link: /learn/l3-advanced/04-tools-mcp-a2a
+outcomes:
+  - 掌握 Spring AI 1.0+ ChatClient、Advisor 拦截链、结构化输出转换与 VectorStore 抽象
+  - 能够落地声明式 @Tool、MCP Client/Server Starter 与基于 ACL 过滤的企业 RAG
+  - 具备结合 Micrometer/OpenTelemetry、虚拟线程/WebFlux 与权限治理的 Java 生产排障能力
+---
 
-> Spring AI 的 Tool Calling 不能越过企业后端权限。需要回答身份委托、凭证代理、后端二次鉴权和写操作确认时，见 [企业 Tool Gateway 安全执行系统设计面试题](/interview/tool-gateway-security-design)。
+# Spring AI 1.0+ 企业级 Java 接入架构
 
-> Spring AI 是 Java/Spring 生态里的大模型应用抽象层。面试里出现 Spring AI，通常不是在考你背 API，而是在考你能不能把 LLM 能力接入已有 Java 后端、权限体系、日志审计、配置中心和微服务治理。应用全链路见 [LLM 应用开发实战](/engineering/llm-app-dev)，生产化追问见 [Spring AI / Java AI 生产化高频问答](/interview/spring-ai-production-qna)，完整 Java 分层、流式、事务工具和 LLMOps 架构见 [Java / Spring AI 生产架构系统设计面试题](/interview/java-ai-production-architecture-system-design)，框架对比见 [LangChain 与应用框架](/engineering/langchain)。
+> **定位与姊妹页分工**：本页聚焦 Spring AI 1.0+ 核心抽象（`ChatClient`、`Advisor` 链、结构化输出、`@Tool` 与 MCP Starter、RAG 与 `VectorStore`、Micrometer/OTel 观测）以及与 LangChain4j 的客观对比。高频 Java 面试速答请看 [Spring AI / Java AI 生产化高频问答](/interview/spring-ai-production-qna)；完整分层、事务工具与 LLMOps 系统设计请看 [Java / Spring AI 生产架构系统设计面试题](/interview/java-ai-production-architecture-system-design)；身份委托与二次鉴权请看 [企业 Tool Gateway 安全执行系统设计面试题](/interview/tool-gateway-security-design)；横向速刷可配合 [基础篇高频问答加厚版](/interview/foundation-qna)。
 
-面试前需要速刷 Spring AI、LangChain、Dify、Agent、RAG 的横向追问，可配合 [基础篇高频问答加厚版](/interview/foundation-qna)。
+## 一、问题定义与 2025-2026 现状校准
 
-## 面试先背这几句话
+Java 企业后端引入大模型时，真正的工程难点从来不是“如何发一个 HTTP POST”，而是**如何把非确定性的 LLM 调用无缝纳入现有的 Spring Security 权限体系、多租户隔离、审计日志、配置中心、熔断限流与微服务观测栈**。如果每个业务线各自手写 HTTP 封装，很快会出现 Prompt 硬编码散落、模型厂商强耦合、Token 无法按租户拆账、SSE 线程被拖满等问题。
 
-- Spring AI 的定位是：在 Spring Boot 里统一模型调用、Prompt 模板、Embedding、VectorStore、Tool Calling 和 RAG 组件。
-- Java 团队用 Spring AI 的价值不是“少写 HTTP”，而是把 LLM 接入已有的配置、权限、监控、日志和微服务治理体系。
-- ChatClient 是模型对话入口，支持同步和流式调用；Embedding + VectorStore 支撑知识库检索；Tool Calling 把业务 API 暴露给模型调用。
-- 银行、政企、客服场景最看重审计、权限、稳定性和可控成本，所以 Spring AI 项目要讲清超时、重试、限流、SSE、降级和数据隔离。
-- Spring AI 适合 Java 生产系统，LangChain 适合 Python 生态快速编排，LangGraph 适合复杂有状态 Agent。选型看团队、系统边界和可维护性。
+2025 至 2026 年，Spring AI 随着 **1.0 GA 及 1.1+ 迭代**完成生产化定型，四项关键变化需准确掌握：
 
-## Spring AI 解决什么问题
-
-不用框架时，Java 服务里常见写法是每个业务模块自己封装模型 HTTP 请求。这种方式 demo 很快，但生产会出现问题：
-
-- 不同模型 SDK/API 格式不一，业务代码和模型厂商耦合。
-- Prompt、模型参数、输出解析、流式协议散落在各处，难以统一治理。
-- RAG、Embedding、向量库、工具调用没有统一抽象，换组件成本高。
-- 权限、审计、限流、成本统计没有统一入口。
-- 线上排障时不知道哪次请求用了哪个 prompt、哪个模型、多少 token、调用了哪些工具。
-
-Spring AI 的价值是把这些横切能力收拢成 Spring 风格的组件，让 LLM 应用像普通后端能力一样被配置、注入、观测和治理。
-
-## 核心抽象
-
-| 抽象 | 作用 | 面试表达 |
-| --- | --- | --- |
-| ChatClient | 对话模型调用入口，可组织 prompt、参数、同步/流式返回 | 类似业务层调用模型的统一 client |
-| Prompt Template | 把系统指令、用户变量、上下文片段模板化 | 避免 prompt 硬编码散落 |
-| Output Converter / Parser | 把模型输出转成结构化对象 | 降低 JSON 不稳定对业务的影响 |
-| EmbeddingModel | 把文本转向量 | RAG 的离线索引和在线 query embedding |
-| VectorStore | 向量库统一接口 | 对接 pgvector、Milvus、Redis、ES 等 |
-| Advisor | 在调用前后增强上下文、记忆、RAG、审计等 | 类似 LLM 调用链路的拦截器 |
-| Tool Calling | 把 Java 方法或业务工具暴露给模型调用 | 让模型查询订单、创建工单、查库存 |
-
-官方文档中，ChatClient 被定义为和 AI Model 通信的 fluent API，并支持同步和流式模型；Advisors 则用于在交互前后做增强、转换和复用生成式 AI 模式。面试无需背接口细节，但要能讲出这些抽象在生产链路里的位置。
-
-## 企业 Java 接入架构
+1. **工具调用转向声明式 `@Tool` / `@ToolParam`**：取代早期繁琐的 `@Bean Function` 回调注册，由统一的 `ToolCallingManager` 管理参数解析、异常转换与循环上限控制。
+2. **原生 MCP Client / Server Boot Starter**：官方提供 `spring-ai-starter-mcp-client` 与 `spring-ai-starter-mcp-server-webflux`（支持 stdio 与 Streamable HTTP / SSE 传输），把 Spring Bean 直接暴露为标准 MCP 工具，或将外部 MCP Server 注入 `ChatClient`。
+3. **模块化 RAG 与 `Advisor` 链统一**：除开箱即用的 `QuestionAnswerAdvisor` 外，提供可插拔的 `RetrievalAugmentationAdvisor`（串联 Query 改写、元数据过滤、检索与上下文注入），拦截器统一抽象为 `CallAdvisor` 与 `StreamAdvisor`。
+4. **Micrometer + OpenTelemetry GenAI 观测原生化**：自动采集模型延迟、Token 用量、Embedding 耗时与工具调用 Span，直接对接 Prometheus / Grafana / Tempo。
 
 ```text
-Web / App / 客服台
-  -> Spring MVC / WebFlux API
-  -> Auth + Tenant Context + Rate Limit
-  -> AI Service
-      -> Prompt Template / Policy
-      -> RAG Retriever: Embedding + VectorStore + ACL Filter
-      -> ChatClient: model params + streaming
-      -> Tool Calling: order / ticket / CRM / account API
-  -> Audit Log + Trace + Cost Meter
-  -> SSE / JSON / 工单结果
+Web / App / 客服工作台
+  -> Spring MVC (Virtual Threads) / Spring WebFlux
+  -> Spring Security Auth + TenantContext + RateLimiter (Resilience4j)
+  -> AI Application Service (Thin Adapter)
+       -> ChatClient.Builder (Fluent API)
+            -> Advisor Chain: [10] AuditAdvisor -> [20] GuardrailAdvisor
+                           -> [30] ChatMemoryAdvisor -> [40] RAG Advisor (ACL Filter)
+            -> Model Gateway (OpenAI-compatible / Bedrock / Ollama / DashScope)
+            -> ToolCallingManager -> @Tool Service / MCP Client -> Tool Gateway (二次鉴权)
+  -> Micrometer / OTel GenAI Trace + Audit Log + Tenant Cost Ledger
+  -> SSE (text/event-stream) / Typed DTO
 ```
 
-关键点：
+## 二、核心机制、架构与选型对比
 
-- **权限前置**：先从登录态拿 user、tenant、role，再把权限条件带到检索和工具调用。
-- **RAG 不绕过 ACL**：检索前过滤租户和文档权限，检索后再做二次校验。
-- **工具调用最小权限**：只给 Agent 当前任务需要的工具，高危写操作必须确认。
-- **流式输出**：用 SSE 降低体感延迟，但流中也要能处理上游超时、用户断开和内容审核。
-- **可观测**：记录 request_id、model、prompt_version、token、latency、tool_calls、retrieved_docs、error_code。
-- **降级**：模型超时或限流时，可切备用模型、关闭 Agent、转普通 FAQ 或转人工。
+### 2.1 核心抽象与 `Advisor` 执行链
 
-## Spring AI vs LangChain4j vs LangChain
+`Advisor` 之于 `ChatClient`，等价于 Servlet `Filter` 或 Spring AOP 拦截器：按 `getOrder()` 从小到大在请求前改写 Prompt 与上下文，再按逆序在响应后执行审计、敏感词过滤与 Token 计量。
 
-| 选型 | 生态 | 适合场景 | 风险 |
+| 核心抽象 | 对应接口 / 注解 | 生产职责 | 关键注意事项 |
 | --- | --- | --- | --- |
-| Spring AI | Spring 官方生态风格 | Java/Spring Boot 存量系统、企业后端、政企金融 | AI 生态不如 Python 丰富，复杂 Agent 需自己设计 |
-| LangChain4j | Java LLM 应用框架 | Java 团队快速做 RAG、工具调用、Agent demo | 与 Spring 体系的治理集成要自己补 |
-| LangChain | Python 生态 | 快速试验、RAG/Agent 生态丰富、LangGraph 编排 | Java 业务系统要跨语言服务化 |
-| 直接封装 HTTP | 无框架 | 链路简单、极致可控 | 组件复用、观测、工具调用、向量库抽象都要自建 |
+| **ChatClient** | `ChatClient` / `ChatClient.Builder` | Fluent API 统一同步 `.call()` 与流式 `.stream()` | 按业务场景注入不同默认 `Builder`，隔离超时与参数 |
+| **Advisor 链** | `CallAdvisor` / `StreamAdvisor` | 编排记忆、RAG、审计、安全护栏与日志 | 必须同时实现同步与流式接口，避免流式链路绕过审计 |
+| **Structured Output** | `BeanOutputConverter` / `.entity(Class)` | 自动拼接格式指令并反序列化为 Java `record` / DTO | 优先叠加上游原生 JSON Schema 约束解码，禁止裸依赖正则 |
+| **VectorStore** | `VectorStore` / `Filter.Expression` | 屏蔽 pgvector / Milvus / Redis / ES 差异 | 所有查询必须强制注入 `tenantId` 与 `role` 过滤表达式 |
+| **Tool Calling** | `@Tool` / `@ToolParam` / `ToolContext` | 把受控 Java 方法暴露给模型调用 | 身份信息必须经 `ToolContext` 下传，严禁相信模型传入的 `userId` |
+| **MCP Integration** | `ToolCallbackProvider` | 接入企业统一 MCP Server 或对外提供工具 | 生产侧务必加白名单、超时与调用配额，防 `Lethal Trifecta` |
 
-面试结论可以这样讲：
+### 2.2 Spring AI vs LangChain4j vs Python 生态横向对比
 
-> 如果团队主体是 Java/Spring，且要接企业权限、审计、配置和微服务治理，我优先用 Spring AI 或 LangChain4j；如果是复杂 Agent 编排或快速实验，我会用 Python 生态的 LangGraph；生产核心链路最终会保留薄封装，避免业务代码直接依赖某个框架的深层 API。
+| 维度 | Spring AI 1.0+ | LangChain4j | LangChain / LangGraph (Python) | 自研 `RestClient`/`WebClient` |
+| --- | --- | --- | --- | --- |
+| 生态归属 | Spring 官方团队维护 | 独立开源 Java 社区 | Python AI 生态主流 | 零第三方 AI 框架 |
+| Spring Boot 集成度 | 原生 Auto-Configuration | 需引入 starter 适配 | 需跨语言 RPC / HTTP 拆服 | 原生但需自建全部抽象 |
+| 典型单次框架开销 (ms) | 1.0 - 4.0 | 0.8 - 3.5 | 2.5 - 12.0 | 0.2 - 0.8 |
+| 复杂有状态图编排 | 较弱（需配合状态机/自研） | 提供基础 Agentic 抽象 | 强（LangGraph 原生） | 完全手写 |
+| MCP 与 OTel 支持 | 官方 Starter + Micrometer 原生 | 支持 MCP 与监听器 | 生态最全 | 需手写协议与埋点 |
+| 向量库适配数量 | 20+ 主流库 | 25+ 主流库 | 70+ | 按需手写 |
+| 最佳适用场景 | 政企/金融/存量 Spring 微服务 | 非 Spring Java（Quarkus）或轻量 `AiServices` | 复杂多分支 Agent / 离线评测 | 单一极简接口、极致性能 |
 
-## 高频面试题
+务实混合架构在大型企业最常见：**Java + Spring AI 负责在线业务网关、RBAC 权限、SSE 推送、事务工具与合规审计；Python 负责复杂非结构化文档解析、离线 `EDD` 评测与前沿模型实验**，二者通过 HTTP/gRPC 或消息队列解耦。
 
-**Q：Spring AI 相比自己封装 HTTP 有什么收益？**  
-收益是统一抽象和工程治理：模型调用、prompt、embedding、vector store、tool calling、RAG advisor 可以在 Spring 体系里被配置、注入、监控和复用。自己封装 HTTP 初期快，但后期每个业务都重复做超时、重试、流式、日志、成本和模型切换。
+## 三、可运行代码与配置样例
 
-**Q：Java 服务如何做流式输出？**  
-常见是 SSE。后端把上游模型 token stream 转成 `text/event-stream` 推给前端。要处理四件事：客户端断开要取消上游请求；上游超时要发送错误事件并收尾；敏感内容要能中断或延迟输出；日志要记录完整响应或安全摘要。
+下面给出 Spring Boot 3.4+ 与 Spring AI 1.0+ 的核心业务封装，演示四个生产关键点：结构化 `record` 输出、RAG 强制租户 ACL 过滤、`@Tool` 通过 `ToolContext` 获取可信身份、以及 SSE 流式断开时的上游取消钩子。
 
-**Q：大模型接口慢，Java 线程会不会被拖死？**  
-同步 Servlet 模型下要控制线程池、超时和并发；高并发流式场景更适合 WebFlux 或异步执行。无论哪种方式，都要做限流、排队、熔断和降级，避免上游慢请求把业务线程耗尽。
+```java
+package com.example.ai.support;
 
-**Q：RAG 权限怎么做？**  
-文档入库时带 tenant_id、doc_id、role、owner、department 等元数据；查询时从用户上下文生成过滤条件，先过滤再召回，召回后做二次权限校验。不能先全局召回再靠 prompt 告诉模型“不要泄露”。
+import java.time.Duration;
+import java.util.List;
+import java.util.Map;
+import org.springframework.ai.chat.client.ChatClient;
+import org.springframework.ai.chat.client.advisor.vectorstore.QuestionAnswerAdvisor;
+import org.springframework.ai.chat.model.ToolContext;
+import org.springframework.ai.tool.annotation.Tool;
+import org.springframework.ai.tool.annotation.ToolParam;
+import org.springframework.ai.vectorstore.SearchRequest;
+import org.springframework.ai.vectorstore.VectorStore;
+import org.springframework.http.codec.ServerSentEvent;
+import org.springframework.stereotype.Component;
+import org.springframework.stereotype.Service;
+import reactor.core.publisher.Flux;
 
-**Q：Tool Calling 如何接企业业务系统？**  
-把工具封装成业务服务方法，输入参数用 schema 约束，输出结构化错误码。只读工具和写工具分开授权，写操作先生成待确认动作，由用户或审核人确认后再执行真实 API。
+// 1. 强类型 Output Contract（reasoning 前置提升分类准确率）
+public record TicketDecision(
+    String reasoning,
+    String intent,          // policy_qa | order_query | create_ticket
+    boolean requiresHuman,
+    List<String> citedDocIds
+) {}
 
-**Q：Spring AI 项目怎么讲成本控制？**  
-按租户、应用、模型记录输入/输出 token；简单意图用小模型或规则分类；高频问题做缓存；RAG 控制 Top-K 和上下文长度；模型超时或预算超限时降级到 FAQ、短回答或人工。
+// 2. 受控只读工具：绝不从模型参数接收 tenantId / userId
+@Component
+class OrderReadTools {
 
-## 面试专项：Spring AI 生产排障
+    @Tool(name = "get_order_status", description = "查询当前登录用户本人名下的订单状态，仅只读")
+    public Map<String, Object> getOrderStatus(
+        @ToolParam(description = "业务订单号，如 ORD-202601") String orderId,
+        ToolContext toolContext
+    ) {
+        String tenantId = (String) toolContext.getContext().get("tenantId");
+        String userId = (String) toolContext.getContext().get("userId");
+        if (tenantId == null || userId == null) {
+            return Map.of("error_code", "UNAUTHORIZED", "message", "缺少可信身份上下文");
+        }
+        // 实际生产此处调用带行级权限校验的 OrderService
+        return Map.of("orderId", orderId, "tenantId", tenantId, "status", "SHIPPED");
+    }
+}
 
-Spring AI 面试最容易从“你会用 ChatClient 吗”转向“线上出问题怎么排”。可以按 **入口、模型、RAG、工具、输出、观测** 六层回答。
+// 3. AI 应用服务层
+@Service
+public class SupportAiService {
 
-| 线上现象 | 常见原因 | 排查与修复 |
-| --- | --- | --- |
-| SSE 流到一半中断 | 客户端断开、上游超时、代理缓冲、连接数耗尽 | 监听断开事件取消上游请求；设置心跳和超时；Nginx 关闭缓冲；记录 partial response |
-| Java 线程池被拖满 | 同步阻塞等待慢模型，缺少超时和并发隔离 | AI 调用使用独立线程池/异步/WebFlux；设置 bulkhead、timeout、熔断 |
-| RAG 偶发越权 | 只在 prompt 里写权限，检索层未过滤 | tenant/role/doc ACL 前置到 VectorStore 和 BM25；生成前二次校验引用文档 |
-| Tool Calling 调错业务 API | 工具描述模糊、参数太自由、读写工具混放 | schema 变窄；只读/写操作分开；写操作加确认；工具输出结构化错误码 |
-| JSON 输出不稳定 | 只靠自然语言约束，解析失败无恢复 | 使用结构化输出/Output Converter；失败时解析重试；关键字段服务端校验 |
-| 成本突然升高 | Top-K 过大、长上下文、循环调用、缓存失效 | token 计量按 app/tenant/prompt_version 拆账；预算熔断；模型路由和缓存 |
-| 换模型后效果漂移 | prompt、工具 schema、拒答风格不兼容 | 通过模型网关灰度；跑 golden set 和 bad case；保留旧模型回滚 |
+    private final ChatClient chatClient;
+    private final VectorStore vectorStore;
+    private final OrderReadTools orderReadTools;
 
-### 面试可复述版本
+    public SupportAiService(ChatClient.Builder builder, VectorStore vectorStore, OrderReadTools tools) {
+        this.chatClient = builder
+            .defaultSystem("你是企业客服助手。仅依据检索到的制度文档或工具返回作答，缺失依据时明确拒答。")
+            .build();
+        this.vectorStore = vectorStore;
+        this.orderReadTools = tools;
+    }
 
-> 我不会把 Spring AI 项目只讲成调用 ChatClient。生产排障会先看入口层的 SSE 和线程池，再看模型调用的超时、限流、重试和 fallback；RAG 问题拆检索、权限和上下文；Tool Calling 问题拆 schema、授权、幂等和错误码；最后用 trace 把 prompt、模型、token、工具调用和引用文档串起来。这样才能定位是模型问题、业务 API 问题，还是工程治理问题。
+    public TicketDecision triage(String question, String tenantId, String role) {
+        // ACL 前置过滤表达式：禁止全局召回后再靠 Prompt 掩盖
+        String aclExpr = String.format("tenantId == '%s' && allowedRole == '%s'", tenantId, role);
+        QuestionAnswerAdvisor ragAdvisor = QuestionAnswerAdvisor.builder(vectorStore)
+            .searchRequest(SearchRequest.builder().topK(5).similarityThreshold(0.72).build())
+            .build();
 
-## 项目讲法
+        return chatClient.prompt()
+            .user(question)
+            .advisors(ragAdvisor)
+            .advisors(spec -> spec.param(QuestionAnswerAdvisor.FILTER_EXPRESSION, aclExpr))
+            .call()
+            .entity(TicketDecision.class);
+    }
 
-银行客服 Agent 可以这样讲：
+    public Flux<ServerSentEvent<String>> streamAnswer(String question, String tenantId, String userId) {
+        return chatClient.prompt()
+            .user(question)
+            .tools(orderReadTools)
+            .toolContext(Map.of("tenantId", tenantId, "userId", userId))
+            .stream()
+            .content()
+            .bufferTimeout(8, Duration.ofMillis(60)) // 微批聚合降低网络帧与前端渲染抖动
+            .map(chunks -> ServerSentEvent.builder(String.join("", chunks)).event("message.delta").build())
+            .timeout(Duration.ofSeconds(30))
+            .doOnCancel(() -> {
+                // 记录客户端取消事件，Reactor 取消信号将向下游 WebClient 传播以中止上游 HTTP
+            });
+    }
+}
+```
 
-> 我们在 Spring Boot 服务里用 Spring AI 做统一 AI 接入层。用户问题先经过意图识别，制度类问题走 RAG，账户/账单类问题通过 Tool Calling 调用内部只读 API，高危操作只生成工单或待确认动作。RAG 检索带租户和权限过滤，模型输出通过 SSE 返回。上线时重点做了超时、重试、限流、审计日志和 token 成本统计，避免模型慢请求影响核心交易系统。
+配套 `application.yml` 关键治理配置（接模型网关、MCP Client 与 Micrometer/OTel 观测）：
 
-加分细节：
+```yaml
+spring:
+  threads:
+    virtual:
+      enabled: true                    # JDK 21+ 虚拟线程保护 MVC 同步调用
+  ai:
+    openai:
+      base-url: https://llm-gateway.internal.example.com/v1
+      api-key: ${LLM_GATEWAY_TOKEN}
+      chat:
+        options:
+          model: qwen-max-latest
+          temperature: 0.1
+          max-tokens: 1024
+    mcp:
+      client:
+        enabled: true
+        request-timeout: 10s
+        toolcallback:
+          enabled: true
+    chat:
+      observations:
+        include-prompt: false          # 生产默认关闭明文上报，防止 PII 泄漏到监控系统
+        include-completion: false
+management:
+  tracing:
+    sampling:
+      probability: 0.2                 # 生产按比例采样，异常链路强制 100% 保留
+```
 
-- 用模型网关统一管理上游 Key 和路由，业务不直接接触模型厂商。
-- Prompt、模型、工具 schema 版本化，支持灰度和回滚。
-- 把 bad case 写入评估集，每次改 prompt 或换模型都跑回归。
+## 四、生产踩坑与线上排障清单
 
-## 系统设计追问
+| 线上现象 | 常见根因 | 关键观测指标 | 最小侵入修复 |
+| --- | --- | --- | --- |
+| 高并发下普通业务接口也全部超时 | 在默认 Tomcat 200 线程池中同步阻塞等待 15 秒的慢 LLM 响应 | `tomcat.threads.busy`、`http.server.requests` | 开启 JDK 21 虚拟线程或迁移流式接口至 WebFlux，并用 Resilience4j Bulkhead 隔离并发槽位 |
+| SSE 流式输出卡顿或 60 秒后中断 | Nginx 开启了默认 `proxy_buffering` 或 `proxy_read_timeout` 过短 | `sse.disconnect_before_done_rate` | 响应头加 `X-Accel-Buffering: no`，代理超时调至 120s+，定时发心跳注释帧 |
+| RAG 偶发回答出其他租户或高密级文档内容 | 只在 System Prompt 中声明权限，未在 `VectorStore` 检索前注入 ACL 过滤 | `rag.acl_denied_postcheck_count` | 在 `Advisor` 中强制注入 `FILTER_EXPRESSION`，检索后按 `doc_id` 再做一次服务端权限复核 |
+| 模型传入伪造 `userId` 查到他人订单 | 将 `userId`/`tenantId` 暴露为 `@ToolParam`，被 Prompt Injection 篡改 | `tool.auth_mismatch_count` | 从工具 Schema 删除身份参数，改由 `ToolContext` 注入 Spring Security 已鉴权主体 |
+| `BeanOutputConverter` 偶发 JSON 解析异常 | 模型输出被 Markdown 代码块包裹或截断（`finish_reason=length`） | `llm.structured_parse_fail_rate` | 开启上游原生 JSON Schema 严格模式，校验 `finish_reason`，配置最多 1 次修复重试 |
+| 监控平台出现用户手机号/银行卡明文 | 误在生产开启 `log-prompt` 或 `include-prompt: true` | 安全审计告警 | 关闭明文 Trace 开关，仅记录哈希、Token 数与脱敏摘要，高危字段前置脱敏 |
+| 多轮对话 Token 费用呈二次方增长 | `MessageChatMemoryAdvisor` 未设窗口上限，且把大段工具 JSON 全部回填 | `gen_ai.client.token.usage` | 限制最近 N 轮窗口 + 远期摘要，工具返回超过阈值时截断或只保留结构化摘要 |
 
-1. 设计一个 Java + Spring AI 企业知识库系统，如何做文档接入、权限过滤、RAG、引用和审计？
-2. 设计一个银行客服 Agent，如何区分制度问答、账户查询、工单创建和转人工？
-3. 如果模型供应商 429 或超时，Spring 服务如何做重试、排队、fallback 和用户提示？
-4. 如何把 Spring AI 服务接入模型网关，让多个业务共享模型能力但成本可拆账？
-5. 如果要从 Dify PoC 迁移到 Java 生产服务，哪些能力必须重写，哪些配置可以保留？
+::: details 进阶深挖：Advisor 顺序编排、Virtual Threads vs WebFlux 与 MCP 权限边界
+1. **Advisor 顺序决定安全性与账单准确性**：外层（小 `order` 值）应放 **Audit / Token 计量**（确保被护栏拦截或失败的请求也有完整审计），其次放 **输入安全护栏**（命中注入直接短路，不触发昂贵的 Embedding 检索），再放 **ChatMemory** 与 **RAG Advisor**，最内层放 **工具/输出校验**。
+2. **JDK 21 Virtual Threads vs WebFlux 怎么选**：若存量系统是 Spring MVC + JPA/JDBC 阻塞驱动，且主要诉求是“别把 Tomcat 线程池拖死”，开启虚拟线程配合 `RestClient` 改造最小（注意避免在 `synchronized` 块内执行网络 IO 造成 carrier thread pinning，JDK 24 已基本消除该限制）。若系统以高并发长连接 SSE（单机数万并发流）、背压控制与流中微批聚合为核心，WebFlux + Reactor `Flux` 的内存占用与取消传播仍具优势。
+3. **MCP Starter 的最小权限原则**：通过 `spring-ai-starter-mcp-client` 自动注入全部远端工具极易扩大攻击面。生产应自定义过滤型 `ToolCallbackProvider`，按当前租户角色与任务意图动态裁剪工具清单，且所有写操作必须经过独立 [Tool Gateway](/interview/tool-gateway-security-design) 执行二次鉴权与人工确认。
+:::
 
-## 延伸阅读
+## 五、延伸阅读与关联实验
 
-- [Spring AI ChatClient 官方文档](https://docs.spring.io/spring-ai/reference/api/chatclient.html)
-- [Spring AI Advisors 官方文档](https://docs.spring.io/spring-ai/reference/api/advisors.html)
-- [LLM 应用开发实战](/engineering/llm-app-dev)
-- [模型网关与多模型路由](/engineering/llm-gateway)
-- [MaaS 平台与模型服务治理](/engineering/maas-platform)
+- [Spring AI / Java AI 生产化高频问答](/interview/spring-ai-production-qna)：针对 Java AI 岗的深度高频问答集
+- [Java / Spring AI 生产架构系统设计面试题](/interview/java-ai-production-architecture-system-design)：企业分层、事务工具与 LLMOps 端到端蓝图
+- [企业 Tool Gateway 安全执行系统设计面试题](/interview/tool-gateway-security-design)：身份委托、凭证代理与写操作确认
+- [LLM 应用开发实战](/engineering/llm-app-dev)：请求全生命周期、重试、缓存与成本治理
+- [模型网关与多模型路由](/engineering/llm-gateway)：统一 Key 治理、多厂商容错与租户拆账
+- [MaaS 平台与模型服务治理](/engineering/maas-platform)：企业级模型接入与配额管理
+- [L3-05 2026 主流框架选型](/learn/l3-advanced/05-frameworks-comparison)：跨语言框架综合选型
+
+## 六、高频面试追问
+
+**Q1：Spring AI 相比团队自己用 `RestClient` / `WebClient` 封装 HTTP 有什么真实收益？**
+初期调单一厂商接口手写 HTTP 确实更快，但业务扩展到第 2 个模型、RAG、流式 SSE 与多租户审计时，手写方案会在各服务重复造轮子。Spring AI 把 `ChatClient`、`Advisor`、`VectorStore`、`@Tool` 与 Micrometer 观测统一纳入 Spring Boot 自动装配与依赖注入体系，让 LLM 能力能像数据库和 Redis 一样被标准化治理。
+
+**Q2：Spring AI 和 LangChain4j 怎么选？**
+如果团队核心资产是 Spring Boot 3 微服务，看重官方长期维护、Spring Security / Actuator / Micrometer 一致性以及 MCP Boot Starter，优先选 Spring AI。如果团队使用 Quarkus/Helidon 等非 Spring 框架，或特别喜欢 LangChain4j 的声明式 `@AiService` 接口风格与某些特定向量库插件，则可选 LangChain4j。无论选哪家，业务层都应保留一层薄 Service 封装隔离。
+
+**Q3：大模型响应动辄 5 到 20 秒，Java 服务如何避免线程池被打满？**
+三层防线：第一，并发模型解耦，高并发 SSE 优先用 WebFlux，传统 MVC 阻塞栈开启 JDK 21 虚拟线程或使用独立异步线程池；第二，舱壁隔离（Bulkhead），为 AI 调用单独限制最大并发数与排队深度，禁止与核心交易共用线程池；第三，全链路超时、熔断与降级（超时切备用小模型、返回 FAQ 或转人工）。
+
+**Q4：企业知识库用 Spring AI 做 RAG，如何彻底防止跨租户越权？**
+绝不能“先全局向量召回 Top-K，再在 Prompt 里要求模型忽略无权文档”。正确做法是入库时为每个 Chunk 绑定 `tenantId`、`role`、`deptId` 与 `docVersion` 元数据；查询时从 Spring Security 上下文（而非前端传参）构造 `Filter.Expression` 做检索前硬过滤；召回后在服务端对 `doc_id` 做二次 ACL 校验，最后才拼接到 `Context Window`。
+
+**Q5：为什么不能把 `userId` 作为 `@ToolParam` 让模型自己传给工具？**
+因为模型输出属于不可信输入。一旦用户通过 Prompt Injection 诱导模型把 `userId` 改成他人 ID，工具就会发生水平越权。可信身份（`tenantId`、`userId`、权限范围、审批票据）必须由后端通过 `ToolContext` 隐式注入，工具方法内部只用 `ToolContext` 做数据归属校验，模型只负责传业务对象 ID（如订单号）。
+
+**Q6：Spring AI 流式输出里，客户端突然断开连接怎么办？**
+在 WebFlux 中，前端断开 SSE 会触发 Reactor 的 `cancel` 信号，应确保 `WebClient` 链路正确传播取消以中止上游推理（或按业务策略进入短期断连宽限期支持续传，区分“网络抖动断连”与“用户主动点击停止”）。在传统 MVC `SseEmitter` 中，则要显式注册 `onCompletion`、`onTimeout` 和 `onError` 回调释放上游句柄与并发槽位。
+
+**Q7：Spring AI 项目接入企业可观测性时，怎么平衡排障需求与数据合规？**
+默认开启 Micrometer/OTel 的结构化元数据指标：`trace_id`、`tenant_id`、`model`、`prompt_version`、TTFT、总耗时、输入/输出 Token、`tool_name`、`finish_reason` 与错误码；默认关闭 `include-prompt` 与 `include-completion` 明文上报。需要定位 bad case 时，通过受控脱敏流水线将哈希与脱敏样本写入带 RBAC 审计的独立评测库。

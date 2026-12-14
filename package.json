@@ -1,21 +1,30 @@
 {
   "name": "llm-interview-guide",
-  "version": "1.0.0",
-  "description": "大模型面试指南 —— 系统整理 LLM / 大模型八股文与高频面试题，覆盖大模型基础、Transformer、预训练、微调、RLHF、Prompt、RAG、Agent、推理优化与部署、评估、多模态等。",
+  "version": "2.0.0",
+  "description": "LLMGuide —— 大模型应用开发全栈指南与面试手册：L1 入门到 L4 精通四阶段学习图、5 套零依赖可运行 Python 实验、RAG / Agent / MCP / Harness / 评测安全与 89 篇生产系统设计手册。",
   "type": "module",
   "scripts": {
     "dev": "vitepress dev docs",
     "build": "vitepress build docs",
-    "preview": "vitepress preview docs"
+    "preview": "vitepress preview docs",
+    "check": "node scripts/check_docs.mjs",
+    "manifest": "node scripts/check_docs.mjs --update-manifest",
+    "diagrams": "node scripts/generate_diagrams.mjs",
+    "test:labs": "python -m unittest discover -s labs/tests -v"
   },
   "keywords": [
     "LLM",
-    "大模型",
-    "面试",
-    "interview",
-    "Transformer",
+    "大模型应用开发",
+    "AI Engineering",
     "RAG",
     "Agent",
+    "MCP",
+    "A2A",
+    "Context Engineering",
+    "Harness Engineering",
+    "LLMOps",
+    "面试",
+    "Transformer",
     "微调"
   ],
   "author": "Meko1",

@@ -1,5 +1,9 @@
 # RAG 基础与完整流程
 
+::: tip 对应四阶段主线与可运行实验
+配套从零手写 BM25 + 向量混合检索、父子分块、ACL 预过滤与引用溯源核验的完整代码实验，请见 **[L2-03 RAG 核心链路从零到一](/learn/l2-foundation/03-rag-fundamentals)**、**[L3-01 进阶 RAG 与 RAGAS 评估](/learn/l3-advanced/01-advanced-rag)** 与 **[Lab 03 从零手写 Hybrid RAG](/labs/lab03-hybrid-rag)**。
+:::
+
 > RAG 是当下大模型落地最核心、面试最高频的方向之一。本文系统讲清它解决什么问题、完整流程的每个环节、核心组件、范式演进、评估与生产化考量，是 RAG 的总纲。Embedding/向量库选型见 [Embedding 与向量数据库](/rag/embedding-vectordb)，进阶优化见 [RAG 进阶与优化](/rag/rag-advanced)。
 
 ![RAG 完整流程：离线建库 + 在线检索增强生成](/diagrams/rag.svg)

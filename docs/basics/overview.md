@@ -1,5 +1,9 @@
 # 大模型核心概念总览
 
+::: tip 对应四阶段主线
+面向应用开发者，直接讲清 Transformer、Attention、RoPE 与 KV Cache 如何决定线上延迟、成本与上下文退化，请见 **[L2-01 应用视角的模型底层机制](/learn/l2-foundation/01-internals-for-app-devs)**。
+:::
+
 > 这一页是“大模型基础”章节的总入口。目标不是把每个公式都讲到最深，而是帮你把 LLM 的核心知识串成一张完整地图：文本如何变成 token，token 如何变成向量，Transformer 如何处理上下文，模型如何训练，为什么会幻觉，推理时如何生成，工程里如何部署、评估和控制风险。读完这页，你应该能回答面试里最常见的开放题：“请你系统介绍一下大语言模型。”
 
 如果你刚从 [新手入门](/beginner/getting-started) 过来，可以把本页当成进阶版地图；如果你已经会一些深度学习，可以把本页当成查漏补缺清单。真正深入每个模块时，再进入侧边栏里的 Transformer、Attention、Tokenizer、Embedding、解码、MoE、长上下文等专题。

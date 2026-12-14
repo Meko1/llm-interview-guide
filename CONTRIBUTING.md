@@ -1,60 +1,61 @@
 # 贡献指南
 
-感谢你愿意为 **LLMGuide（大模型面试指南）** 贡献内容！无论是修正错别字、完善表述，还是新增一整个主题，都非常欢迎。本指南帮你快速上手。
+欢迎参与 **LLMGuide（大模型应用开发全栈指南）** 的共建。无论是修正错误、补全代码实验、更新前沿实践还是推荐高质量一手资料，都可以直接提交 Issue 或 Pull Request。
 
-## 贡献方式
+## 本地环境与常用命令
 
-- 🐛 **报告问题**：内容有错、表述不清、链接失效 → 提 [Issue](https://github.com/Meko1/llm-interview-guide/issues)。
-- ✍️ **改进内容**：修正错误、补充高频追问、完善示例 → 提 Pull Request。
-- 📄 **新增主题**：发现遗漏的高频考点 → 新增页面并接入导航（见下文）。
-- 📚 **推荐资源**：优质课程 / 书籍 / 开源项目 → PR 到 `docs/interview/resources.md`。
-
-## 本地开发
-
-需要 Node.js 18+。
+需要 Node.js 18+（推荐 20+）；如涉及 `labs/` 代码改动，需要 Python 3.10+（推荐 3.11+，纯标准库零额外依赖）。
 
 ```bash
 git clone https://github.com/Meko1/llm-interview-guide.git
 cd llm-interview-guide
 npm install
-npm run dev        # http://localhost:5173，支持热更新
-npm run build      # 提交前请确保构建通过
+npm run dev          # 本地热更新预览 http://localhost:5173
+npm run check        # 文档门禁：内部死链、frontmatter、config 导航、URL 清单
+npm run test:labs    # 运行 labs/tests 全部自动化单测
+npm run diagrams     # 重新生成核心矢量 SVG 架构图
+npm run build        # 严格静态构建（ignoreDeadLinks: false）
 ```
 
-## 内容写作规范
+## 核心架构约束
 
-为保持全站风格一致，新增/修改内容请遵循以下约定（参考现有页面，如 `docs/basics/transformer.md`）：
+1. **单一事实源（One Home per Fact）**：每个核心概念优先在 `docs/learn/` 对应阶段建立权威主讲（Concept Home），其他页面通过站内链接引用，避免大段复制粘贴导致漂移。详见 [ADR-0002](./docs/adr/0002-four-stage-learning-graph-and-one-home-per-fact.md)。
+2. **统一领域术语**：严格遵循根目录 [GLOSSARY.md](./GLOSSARY.md) 的规范定义与 `_Avoid_` 清单（例如区分 `Workflow` 与 `Agent`、`Context Window` 与 `Memory`、`KV Cache` 与 `Prefix Cache` 与 `Semantic Cache`）。
+3. **历史 URL 零破坏**：不要直接删除或重命名已发布页面；新增页面后运行 `npm run manifest` 更新 `scripts/url-manifest.json`。详见 [ADR-0001](./docs/adr/0001-dual-layer-architecture-and-url-preservation.md)。
+4. **实验零外部依赖**：`labs/` 下的主线实验仅使用 Python 标准库，必须同时支持离线 `--mock` 模式（供 CI 确定性测试）与 OpenAI 兼容环境变量 `--live` 模式。详见 [ADR-0003](./docs/adr/0003-zero-dependency-python-labs-with-offline-mock-mode.md)。
 
-1. **面试导向、问答为主**：聚焦「面试官会怎么问」，少堆理论、少贴大段可运行代码，必要时给极简伪代码/公式即可。
-2. **页面结构**：
-   - 开头用一句 `> 引用` 点明本文价值与适用场景。
-   - 正文用 `##` / `###` 分节，多用**对比表格**和简洁要点。
-   - 结尾必须有 `## 高频追问` 小节，用 `**Q：……**` 形式列出常见追问与简明回答。
-3. **图示**：本站未启用 mermaid，请用 ` ``` ` 代码块内的 ASCII 图，确保正确渲染。
-4. **公式**：用 `$...$`（行内）或 `$$...$$`（独立行）书写 LaTeX。
-5. **语气**：中立专业、面向通用读者；可在合适处补充「后端工程师视角」类比，但不喧宾夺主。
-6. **交叉链接**：相关主题用站内链接互连，如 `[Attention](/basics/attention)`，方便读者跳转。
-7. **准确性**：技术内容务必准确，拿不准的结论标注「存在争议」或给出权威出处，宁缺毋滥。
+## 写作与排版规范
 
-## 新增一个页面的步骤
+- **工程语态**：保持克制、客观、量化，避免感叹号与夸张修饰词；明确区分实证数据与工程推断。
+- **分隔符约定**：不使用中圆点作为分隔符，优先使用 `/`、`|`、`—` 或空格。
+- **表格格式**：对比维度清晰，数值列右对齐（`---:`）。
+- **主线与实验页 Frontmatter**：`docs/learn/` 与 `docs/labs/` 下的章节页（`index.md` 除外）必须包含以下字段：
 
-1. 在 `docs/<板块>/` 下创建 `your-topic.md`，按上面的写作规范撰写。
-2. 在 `docs/.vitepress/config.mts` 中：
-   - 把页面加入对应板块的 `sidebar`；
-   - 如开了新板块，记得同步更新 `nav`。
-3. 如适合作为重点内容，可在 `docs/index.md` 首页的「必看」或特性卡片中露出。
-4. 运行 `npm run build` 确认无报错、无死链。
+```yaml
+---
+title: 章节标题
+stage: L2 基础 # L1 入门 | L2 基础 | L3 进阶 | L4 精通 | 动手实验
+difficulty: 基础
+readingTime: 18 分钟
+prerequisites:
+  - text: 前置章节名
+    link: /learn/l1-starter/04-prompt-as-contract
+lab:
+  text: Lab 02 结构化输出与评测
+  link: /labs/lab02-structured-eval
+outcomes:
+  - 学完后可验证的具体产出 1
+  - 学完后可验证的具体产出 2
+---
+```
 
-## 提交 Pull Request
+- **Vue 模板安全**：VitePress 会用 Vue 3 编译 Markdown，正文中的 XML 或占位标签（如 `` `<instructions>` ``、`` `<untrusted_data>` ``）以及双花括号必须放入反引号或代码块中。
+- **KaTeX 数学与货币安全**：行内公式使用 `$...$`，独立公式使用 `$$...$$`。正文表示美元价格时请使用 `USD 2.0` 或反引号 `` `$2.00` ``，避免同一段内出现两个裸 `$` 触发误解析。
+- **架构图示**：核心架构图使用静态矢量 SVG（见 `scripts/generate_diagrams.mjs`），确保浅色与暗黑模式下均清晰可读。
 
-1. Fork 本仓库并基于 `main` 新建分支（如 `docs/add-xxx`）。
-2. 提交信息建议用语义化前缀：`docs: 新增 XXX 页面` / `fix: 修正 XXX 表述` / `chore: ……`。
-3. 提交前本地 `npm run build` 通过。
-4. 发起 PR，简要说明改动内容与动机。
-5. 维护者 Review 后合并，推送到 `main` 会自动部署上线。
+## 新增页面流程
 
-## 行为准则
-
-请保持友善、专业、尊重。我们希望这是一个对新手友好、乐于分享的开源社区。
-
-再次感谢你的贡献！如果项目对你有帮助，也欢迎点一个 ⭐ Star。
+1. 确定页面归属：阶段主线放入 `docs/learn/l*-*/`，实验导读放入 `docs/labs/`，专项参考放入对应参考目录。
+2. 在 `docs/.vitepress/config.mts` 中将页面挂入对应 `sidebar`（必要时更新 `nav`）。
+3. 运行 `npm run manifest` 登记新路由，再依次执行 `npm run check`、`npm run test:labs` 与 `npm run build`。
+4. 基于 `main` 创建语义化分支并提交 PR（如 `docs: add ...`、`lab: fix ...`）。

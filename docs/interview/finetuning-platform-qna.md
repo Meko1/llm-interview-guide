@@ -1,133 +1,236 @@
+---
+title: "微调、后训练对齐与模型平台高频问答"
+stageId: l4-mastery
+trackRole: playbook
+order: 313
+difficulty: 进阶
+readingTime: 18 分钟
+updated: "2026-12"
+prerequisites:
+  - text: 微调与后训练决策
+    link: /learn/l4-mastery/04-finetuning-and-adaptation
+  - text: 生产评测与 Judge 校准
+    link: /learn/l4-mastery/02-production-evals-judge
+  - text: 高可用网关与 FinOps
+    link: /learn/l4-mastery/06-reliability-observability-finops
+outcomes:
+  - 准确对比 SFT、LoRA、QLoRA、DPO、KTO、ORPO、SimPO、PPO 与 GRPO / RLVR 的适用边界与资源账本
+  - 设计具备数据血缘、Chat Template 漂移检测、五道 CI/CD 评测门禁与一键回滚的多租户微调/MaaS 平台
+  - 在面试中清晰区分模型网关与 MaaS 平台，并用量化项目叙事回答微调 vs RAG 的连环追问
+---
+
 # 微调与模型平台高频问答
 
-> 这页面向算法微调、LLM 应用工程、AI Infra / MaaS 平台岗位。目标是把 SFT、PEFT、LoRA、QLoRA、RLHF、DPO、模型网关、评测门禁这些高频词，整理成面试可直接复述的答案。基础概念见 [微调范式](/finetuning/finetuning)、[LoRA / QLoRA](/finetuning/lora)、[RLHF / DPO](/finetuning/rlhf)、[MaaS 平台](/engineering/maas-platform)。
+> **定位与姊妹页分工**：本页面向后训练算法、LLM 应用工程与 AI / MaaS 平台岗位，系统覆盖 **SFT / LoRA / QLoRA / DPO / GRPO(RLVR) 方法选型、数据血缘、模板漂移、多租户训练与评测门禁回滚**。基础概念详述见 [微调范式](/finetuning/finetuning)、[LoRA / QLoRA](/finetuning/lora) 与 [偏好优化全景](/finetuning/preference-optimization)；推理压测与 TCO 成本问答见 [推理与成本问答](/interview/inference-cost-qna)。
 
-## 怎么用这页
+## 一、问题定义与 2025-2026 面试考察风向校准
 
-- 面试前 30 分钟：先背每节第一题和最后的速背清单。
-- 算法微调岗：重点刷 SFT/LoRA/QLoRA/DPO 和评估。
-- LLM 应用岗：重点刷“微调 vs RAG vs Prompt vs 长上下文”和项目讲法。
-- AI 平台岗：重点刷模型网关、MaaS、评测门禁、成本治理。
+2025-2026 年，企业对“要不要微调”变得更加克制。随着通用基座与结构化输出能力增强，面试官不再因为“跑过 LLaMA-Factory LoRA”给高分，而是连续追问四个生产难题：
 
-回答结构建议固定为：**问题定义 -> 工程链路 -> 关键取舍 -> 评估指标 -> 风险兜底**。
+1. **决策合理性**：为什么 Prompt + RAG + 路由不够，非要微调？ROI 怎么算？
+2. **后训练范式升级**：除 SFT/DPO 外，何时引入 **GRPO / RLVR**（可验证奖励强化学习）？
+3. **静默事故防控**：如何发现 **Chat Template 漂移**、数据污染、灾难性遗忘与 Reward Hacking？
+4. **平台化治理**：多租户下如何管理数据集血缘、LoRA Adapter 版本、评测门禁、灰度与秒级回滚？
 
-## SFT / PEFT / LoRA / QLoRA
+固定五步答题骨架：**业务目标与基线 -> 数据与训练范式 -> 关键超参与取舍 -> 多维评测门禁 -> 灰度与回滚兜底**。
 
-**Q：SFT 和 PEFT 是一回事吗？**
-不是。SFT 是训练目标，回答“用什么数据、让模型学什么行为”；PEFT 是训练方式，回答“动哪些参数、花多少资源训练”。SFT 可以全参做，也可以用 LoRA、QLoRA 这类 PEFT 做。面试里一句话可以说：**SFT 是让模型学会按指令回答，PEFT 是用更低成本完成这个适配。**
+## 二、核心机制、架构与选型对比
 
-**Q：SFT 数据怎么构造？为什么通常只对 assistant 回答算 loss？**
-数据一般来自人工标注、强模型蒸馏、真实日志清洗、Self-Instruct 和业务 bad case 回流。训练时 prompt/system/user 部分通常做 mask，只对 assistant 部分算 loss，因为目标是让模型学“如何回答”，不是拟合用户提问。否则模型容易学会复述问题或破坏对话模板。
+### 1. 微调 vs RAG vs Prompt vs 长上下文决策矩阵
 
-**Q：SFT 最容易踩哪些坑？**
-第一是 chat template 不一致，训练和推理的角色标记不同会让模型输出错乱。第二是低质蒸馏数据太多，模型学到废话、幻觉和错误格式。第三是训练轮数和学习率过大，导致过拟合和灾难性遗忘。第四是没有独立评估集，只看训练 loss，结果上线后才发现格式遵循、拒答、事实准确率下降。
+| 核心业务诉求 | 首选方案 | 典型反例 / 禁用理由 | 核心验收指标 |
+| :--- | :--- | :--- | :--- |
+| 私有知识、频繁更新、强权限隔离 | **RAG** | 参数更新慢、不可溯源、难按租户隔离与即时删除 | Recall@K、引用准确率、越权率（0%） |
+| 固定格式、领域话术、分类/抽取 | **Prompt / Schema -> SFT / LoRA** | 先跑 Prompt 基线；稳定高流量后再用 SFT 提效降本 | 格式首次通过率、F1、通用回归掉点 |
+| 一次性临时阅读单份长报告 | **长上下文** | 不替代全库索引与权限治理，高并发下 KV 成本高 | 关键信息抽取率、TTFT、单次成本 |
+| 拒答边界、简洁度、多轮语气偏好 | **DPO / SimPO / KTO** | 纯 SFT 难抑制“啰嗦/讨好/误拒”等负向行为 | 有害拒答率、正常误拒率、Win-rate |
+| 数学、代码、SQL、工具多步验证 | **GRPO / RLVR** | 需要确定性 Verifier，开放写作类任务不适用 | Pass@1 / Pass@k、验证器通过率、Token 效率 |
 
-**Q：LoRA 的核心假设是什么？为什么低成本有效？**
-LoRA 假设微调带来的权重变化量 `ΔW` 近似低秩，可以用两个小矩阵 `B A` 表示。冻结原权重，只训练低秩旁路，训练参数量从 `d*d` 降到 `2*d*r`。它有效的直觉是：业务微调大多是在少数方向上改变模型行为，如格式、风格、领域任务模式，而不是重学全部语言知识。
+### 2. SFT / PEFT 与 2026 主流对齐算法对比
 
-**Q：LoRA 为什么通常没有额外推理延迟？**
-训练完成后可以把低秩旁路合并回原权重：`W' = W + (alpha/r) * B A`。合并后推理图和原模型一致，所以不增加额外前向层。Adapter 则是串行插入新模块，推理时必须多跑一段网络，因此会增加延迟。
+| 算法 | 所需常驻模型数 | 显存开销 | 数据形态 | 在线探索 | 核心优势与典型风险 |
+| :--- | ---: | ---: | :--- | :--- | :--- |
+| 全参 SFT | 1（+ Adam 状态） | 极高（~16x 参数字节） | `(prompt, response)` | 否 | 上限高；最易过拟合与灾难性遗忘 |
+| **LoRA** | 1 冻结 + 低秩旁路 | 中（省约 60%-70%） | `(prompt, response)` | 否 | 旁路可合并零推理开销；秩过小限制复杂推理 |
+| **QLoRA** | 1（4-bit NF4）+ BF16 旁路 | 低（省约 80%+） | `(prompt, response)` | 否 | 单卡可微调大模型；反量化略慢于 BF16 LoRA |
+| **DPO** | 2（Policy + Ref） | 中高 | `(x, y_w, y_l)` 成对 | 否 | 无显式 RM、稳定好训；易出现长度偏置与离线分布偏移 |
+| **KTO** | 2（Policy + Ref） | 中高 | `(x, y, good/bad)` 单条 | 否 | 适配线上点赞/点踩不配对反馈；需调正负权重 |
+| **ORPO / SimPO** | 1（无 Ref） | 中 | 成对偏好（ORPO 合 SFT） | 否 | 省去参考模型显存；SimPO 长度归一化缓解变长倾向 |
+| **PPO（RLHF）** | 4（Policy/Ref/RM/Critic） | 极高 | Prompt + RM 打分 | 是 | 在线探索强；工程最重、超参敏感、易 Reward Hacking |
+| **GRPO（RLVR）** | 2（Policy + Ref）+ Verifier | 中高 | Prompt + 组采样 $G$ 条 | 是 | 去掉 Critic 省显存；组内标准化优势，专配可验证奖励 |
 
-**Q：r、alpha、target_modules 怎么调？**
-`r` 决定旁路容量，常从 8/16/32 起步，不是越大越好；过大可能过拟合、存储变大、训练不稳。`alpha` 控制旁路强度，常取 `r` 的 1 到 2 倍。`target_modules` 比盲目增大 `r` 更关键，常从 `q_proj/v_proj` 起步，复杂任务再扩到 `k_proj/o_proj` 和 FFN 的 `gate/up/down`。面试可以说：**先扩大覆盖层，再小步调 r 和学习率。**
+### 3. 企业多租户微调与 MaaS 平台五道上线门禁
 
-**Q：QLoRA 量化的是哪部分？三件套是什么？**
-QLoRA 量化的是冻结的基座权重，不是 LoRA 旁路。基座以 4-bit NF4 存储，前向时反量化到 BF16 计算；LoRA 参数保持高精度并参与训练。三件套是：4-bit NF4、双重量化、分页优化器。它解决的是显存问题，让较大模型可以在较少 GPU 上做 LoRA 微调。
+```text
+数据接入(血缘/去重/PII脱敏/去污染)
+  -> 模板锁定(chat_template hash + EOS 校验)
+  -> 隔离训练(租户配额/Spot容错/Checkpoint快照)
+  -> 五道评测门禁(Golden Set / 通用回归 / 安全红队 / 延迟成本 / 人工抽检)
+  -> Adapter Registry(base_hash + adapter_sha256 + 灰度路由 + 秒级回滚)
+```
 
-**Q：LoRA 能不能注入新知识？**
-能注入少量稳定知识，但不是它最擅长的场景。LoRA 更适合改风格、格式、任务步骤、领域术语表达和结构化输出习惯。如果知识频繁更新、需要权限过滤、引用溯源，首选 RAG；如果要系统注入大量领域知识，考虑继续预训练或领域预训练，再用 SFT/LoRA 做指令适配。
+| 门禁编号 | 检查项 | 量化准入示例 | 拦截后果 |
+| :--- | :--- | ---: | :--- |
+| Gate 1 | 资产与血缘完整性 | `dataset_hash`、`template_hash`、PII 扫描 0 高危 | 阻断注册 |
+| Gate 2 | 业务 `Golden Dataset` 收益 | 核心任务准确率相对基线 >= +2.0% | 阻断发布 |
+| Gate 3 | 通用能力与格式回归 | 通用子集掉点 <= 1.0%，Schema 通过率 >= 99.0% | 阻断发布 |
+| Gate 4 | 安全与拒答边界 | 越权/注入泄露 0，正常误拒率 <= 2.0% | 阻断发布 |
+| Gate 5 | 性能、成本与回滚演练 | P95 TTFT / TPOT 达标，回滚 SLA <= 60s | 阻断放量 |
 
-## RLHF / DPO / 偏好优化
+### 4. 主流规模微调显存与默认超参起点速查（seq_len = 4K，Gradient Checkpointing）
 
-**Q：RLHF 完整流程怎么讲？**
-经典流程是 `SFT -> Reward Model -> PPO`。先用 SFT 得到会听指令的初始策略；再对同一 prompt 生成多个回答，让人类或强模型做偏好比较，训练奖励模型；最后用 PPO 根据奖励模型分数优化策略，同时加 KL 约束，避免模型偏离 SFT 太远。
+| 模型规模 | QLoRA 4-bit 显存（约 GB） | BF16 LoRA 显存（约 GB） | 全参 SFT 静态状态（GB） | LoRA 推荐起步 `r / alpha` | 推荐起步学习率 |
+| :--- | ---: | ---: | ---: | :--- | ---: |
+| 7B-8B | 10-14（单 24G 可跑） | 22-28（单 40/48G） | 112 | `16 / 32` | `2e-4` |
+| 14B | 16-20（单 24G 紧） | 38-46（单 80G） | 224 | `16 / 32` | `1.5e-4` |
+| 32B | 28-36（单 48G） | 78-92（2x 80G） | 512 | `16 / 32` 或 `32 / 64` | `1e-4` |
+| 70B-72B | 48-60（单 80G） | 165-190（4x 80G） | 1,120 | `16 / 32` 或 `32 / 64` | `5e-5` |
 
-**Q：为什么 PPO 复杂？**
-PPO 通常要同时维护策略模型、参考模型、奖励模型、价值模型，显存、采样、训练稳定性和超参成本都高。它的优势是在线探索能力强，适合有明确奖励、追求上限的场景；缺点是工程复杂、容易 reward hacking。
+> 说明：上表 LoRA/QLoRA 显存为**小 micro-batch + 梯度累积 + 梯度检查点**下的工程经验区间；若序列扩至 16K-32K，激活值与 FlashAttention 中间缓冲会显著上浮。DPO 阶段学习率通常需再下调一个量级（如 `5e-6` 到 `2e-5`），$\beta$ 常从 `0.1` 起步。
 
-**Q：DPO 为什么能简化 RLHF？**
-DPO 利用 RLHF 最优策略与奖励函数之间的关系，把显式奖励模型和 RL 循环消掉，直接在 `(prompt, chosen, rejected)` 偏好对上优化策略。直觉是提高优答相对参考模型的概率，降低劣答相对参考模型的概率。它只需要策略模型和参考模型，训练像监督学习一样稳定，是开源对齐常用选择。
+### 5. 偏好数据标注 Rubric 与防污染核查要点
 
-**Q：DPO、KTO、ORPO、SimPO、GRPO 怎么选？**
-有成对偏好数据、资源有限，优先 DPO。只有单条好/坏反馈，考虑 KTO。想把 SFT 和对齐合并、少放一个参考模型，考虑 ORPO。担心长度偏置和参考模型成本，关注 SimPO。数学、代码、推理这类有可验证奖励且追求上限的任务，考虑 GRPO / RLVR。
+- **同 Prompt 可比性**：`chosen` 与 `rejected` 尽量由同代模型/不同温度采样生成，避免“GPT 风格 vs 开源弱模型风格”让模型只学表面腔调。
+- **六维打分 Rubric**：事实忠实度 > 安全与拒答边界 > 指令与 Schema 遵循 > 帮助性 > 简洁度（主动惩罚注水废话）> 语气一致性。
+- **长度平衡**：统计训练集 `len(chosen) - len(rejected)` 分布，均值应接近 0，防止 DPO 退化为“越长分越高”。
+- **去污染门禁**：训练入库前对公开与私有 `Golden Dataset` 执行 13-gram 重叠与向量近邻去重，命中即踢出并记血缘告警。
 
-**Q：偏好数据怎么采？**
-来源包括人工 pairwise 标注、线上点赞点踩、专家审核、强模型裁判、拒绝采样、bad case 改写。关键是同一 prompt 下的回答要可比，标注 rubric 要清楚，覆盖“有用、诚实、无害、简洁、遵循格式、拒答边界”等维度。不要只收集漂亮样例，还要收集模型容易犯错的困难样例。
+## 三、可运行代码 / 量化算例与答题框架
 
-**Q：reward hacking 和过度拒答怎么防？**
-reward hacking 是模型钻奖励模型空子，比如回答更长、更讨好、看起来更安全但没有解决问题。过度拒答是安全训练过强导致正常请求也拒绝。防法是：偏好数据里同时放“该拒绝”和“不该拒绝”的样本；评估里拆有害拒答率、正常误拒率、帮助性、事实性；训练时控制 KL、步数和数据分布。
+下面这段零依赖 Python 脚本演示 **LoRA 可训练参数量估算** 与 **训练/推理 Chat Template 漂移检测器**（线上 SFT 翻车率最高的隐蔽 Bug 之一）。
 
-## 微调 vs RAG vs Prompt vs 长上下文
+```python
+import hashlib
+import json
 
-| 需求 | 首选 | 面试答法 |
-| --- | --- | --- |
-| 改回答风格、固定格式、领域话术、分类/抽取模板 | SFT / LoRA | 改模型行为，评估格式遵循率、任务准确率 |
-| 私有知识、频繁更新、权限隔离、引用溯源 | RAG | 不把动态知识塞进参数，评估召回、忠实度和引用 |
-| 简单任务、快速验证、低成本试错 | Prompt | 先用 prompt 建 baseline，再决定是否工程化 |
-| 一次性读取长文档、少量临时上下文 | 长上下文 | 适合临时材料，不替代检索索引和权限治理 |
-| 安全偏好、拒答边界、帮助性排序 | DPO / RLHF | 用偏好数据调行为，评估正常拒答与误拒 |
+def lora_param_budget(
+    layers: int,
+    d_model: int,
+    d_ff: int,
+    r: int,
+    n_heads: int,
+    n_kv_heads: int,
+    include_ffn: bool = True,
+) -> dict[str, float]:
+    d_head = d_model // n_heads
+    kv_dim = n_kv_heads * d_head
+    # Attention: q(d->d), k(d->kv), v(d->kv), o(d->d)
+    attn_lora = (
+        2 * (d_model + d_model) * r + 2 * (d_model + kv_dim) * r
+    )
+    # SwiGLU FFN: gate(d->ff), up(d->ff), down(ff->d)
+    ffn_lora = 3 * (d_model + d_ff) * r if include_ffn else 0
+    trainable = layers * (attn_lora + ffn_lora)
+    # BF16 参数(2B) + 梯度(2B) + FP32 AdamW(master 4B + m 4B + v 4B = 12B) = 16B/param
+    optim_mib = trainable * 16 / (1024 ** 2)
+    adapter_mib = trainable * 2 / (1024 ** 2)
+    return {
+        "trainable_M": round(trainable / 1e6, 2),
+        "train_state_MiB": round(optim_mib, 1),
+        "adapter_disk_MiB": round(adapter_mib, 1),
+    }
 
-**Q：面试官问“为什么不用微调解决知识库问答”，怎么答？**
-知识库问答的核心是事实新鲜度、权限、引用和可删除性。微调把知识写进参数，更新慢、难溯源、难按用户权限隔离，也无法保证删除立即生效。更合理的是 RAG 提供事实证据，微调只提升领域表达、格式遵循和拒答风格。
+def render_chat_fingerprint(messages: list[dict[str, str]], bos: str, role_sep: str, eos: str) -> str:
+    rendered = bos + "".join(f"{m['role']}{role_sep}{m['content']}{eos}" for m in messages)
+    return hashlib.sha256(rendered.encode("utf-8")).hexdigest()[:16]
 
-**Q：什么时候 RAG + 微调一起用？**
-企业知识库客服、金融投研、法务制度问答很常见。RAG 负责拿到最新、合规、可引用的事实材料；微调负责让模型稳定按业务话术回答、输出固定结构、遵守拒答和升级人工规则。评估时同时看检索命中、答案忠实、结构化字段正确、误拒率和人工转接率。
+def verify_template_parity(train_fp: str, serve_cfg: dict[str, str], probe: list[dict[str, str]]) -> bool:
+    serve_fp = render_chat_fingerprint(probe, **serve_cfg)
+    return train_fp == serve_fp
 
-## MaaS / 模型网关 / 评测门禁
+if __name__ == "__main__":
+    print("8B Attn-only r=16:", lora_param_budget(32, 4096, 14336, 16, 32, 8, include_ffn=False))
+    print("8B Attn+FFN  r=16:", lora_param_budget(32, 4096, 14336, 16, 32, 8, include_ffn=True))
 
-**Q：MaaS 和模型网关有什么区别？**
-模型网关是流量入口，解决统一接口、鉴权、限流、路由、重试、计费、审计。MaaS 是平台治理层，还包括模型目录、申请审批、租户配额、成本报表、评测门禁、模型生命周期、合规策略。可以说：**网关管请求，MaaS 管模型能力如何被企业安全、可控、可计费地使用。**
+    probe_msgs = [{"role": "system", "content": "Be concise."}, {"role": "user", "content": "Hi"}]
+    train_hash = render_chat_fingerprint(probe_msgs, bos="[BOS]", role_sep=":\n", eos="[EOS]")
+    bad_serve = {"bos": "[BOS]", "role_sep": ": ", "eos": "[EOS]"}  # 少一个换行符导致静默漂移
+    print("Template parity:", verify_template_parity(train_hash, bad_serve, probe_msgs), "| cfg:", json.dumps(bad_serve))
+```
 
-**Q：模型平台上线一个新模型，要过哪些门禁？**
-至少五类：模型目录信息完整；离线评估集达标；成本和延迟不超过预算；安全合规策略通过；灰度和回滚方案就绪。上线不是“模型能调通”，而是“业务能证明质量不劣化、成本可控、出问题能回滚”。
+运行输出样例（Attention+FFN 全覆盖 r=16 仅 `41.94M` 可训练参数，约占 8B 基座 `0.52%`，单个 BF16 Adapter 磁盘体积仅 **80 MiB**；推理端 `role_sep` 少了一个换行符即被指纹校验当场拦截）：
 
-**Q：模型网关如何做成本治理？**
-每次请求记录 `tenant_id/app_id/model/prompt_version/input_tokens/output_tokens/unit_price/cache_status/route_type/latency/status`。再做预算、配额、告警和熔断：低风险任务走小模型，高风险任务走强模型；重复请求用缓存；超预算时降级、排队或拒绝。
+```text
+8B Attn-only r=16: {'trainable_M': 13.63, 'train_state_MiB': 208.0, 'adapter_disk_MiB': 26.0}
+8B Attn+FFN  r=16: {'trainable_M': 41.94, 'train_state_MiB': 640.0, 'adapter_disk_MiB': 80.0}
+Template parity: False | cfg: {"bos": "[BOS]", "role_sep": ": ", "eos": "[EOS]"}
+```
 
-**Q：模型路由怎么设计？**
-先按业务显式选择模型，再逐步加能力路由、成本路由、可用性 failover 和租户合规路由。难度分层可以先用规则，后续用小模型打分或级联。降级链必须验证 prompt 兼容，因为不同模型的工具调用、JSON 稳定性、拒答风格可能不同。
+### 三类项目 45 秒标准讲法
 
-**Q：评测门禁怎么接到 CI/CD？**
-把 prompt、RAG 参数、模型版本、LoRA 版本都当成可发布资产。每次变更自动跑 golden set、bad case 回归、安全集、成本/延迟压测，低于阈值不能发布。灰度后继续看线上用户反馈、人工转接率、幻觉率、拒答率、token 成本和 P95 延迟。
+- **领域 SFT / LoRA 项目**：明确不用微调“灌动态知识”，先用 RAG 解决事实与 ACL 权限，再用 LoRA 做话术与 JSON 格式适配；数据源自脱敏客服日志、专家改写与 Bad Case 回流，锁定 `chat_template` 哈希且仅对 assistant 回复与 EOS 算 Loss；超参从 `r=16, alpha=32` 覆盖 Attention + FFN 起步，混入 $15$% 通用数据防遗忘；过五道评测门禁后经网关灰度。
+- **DPO / 偏好优化项目**：SFT 后答案虽可用但偏冗长且偶发误拒，从线上 Bad Case 构造 `(prompt, chosen, rejected)` 偏好对并明确标注 Rubric（帮助性、事实性、简洁性、拒答边界）；选 DPO 避开 PPO 的 RM/Critic 成本，并用 Pairwise Judge（交换位置去偏）+ 人工抽检双验证，重点对比正常误拒率与危险拒答率。
+- **MaaS / 模型平台项目**：业务通过 Portal 申请模型目录与虚拟 Key，网关统一 OpenAI 兼容协议、RPM/TPM 限流、路由、Fallback、Token 计费与审计；平台层补齐数据集血缘、微调作业隔离、CI 评测门禁与多租户 LoRA 热加载，支持按租户灰度与一键回滚到旧权重和旧 Prompt 快照。
 
-## 项目讲法
+### 面试前 30 分钟速背清单
 
-### 领域 SFT / LoRA 项目
+1. **SFT vs PEFT**：SFT 是训练目标，PEFT（LoRA / QLoRA）是低成本更新方式，两者正交。
+2. **LoRA 调参顺序**：先扩 `target_modules`（Attention + FFN）与修数据质量，再小步调 `lr`、`r`、`alpha`。
+3. **QLoRA 三件套**：4-bit NF4 + 双重量化 + 分页优化器；量化冻结基座，不量化 LoRA 旁路。
+4. **模板漂移**：`chat_template` 差一个空格或 EOS token 都会导致线上静默复读，必须锁哈希做探针单测。
+5. **对齐选型**：离线成对用 DPO / SimPO，单条好坏用 KTO，可验证奖励（代码/数学/SQL）用 GRPO / RLVR。
+6. **回滚三元组**：灰度与 Fallback 必须同时绑定 `(model_version, prompt_version, parser_profile)`。
 
-可以这样讲：
+## 四、生产踩坑与面试红线排障清单
 
-> 我们没有把微调用成“灌知识”，而是先用 RAG 解决事实和权限，再用 LoRA 做领域指令适配。训练数据来自客服日志、专家改写和 bad case 回流，统一成模型 chat template，只对 assistant 部分算 loss。参数上从 r=16、alpha=32、attention+FFN target 开始，设置独立验证集和通用能力回归集，避免过拟合和灾难遗忘。上线前比较格式遵循率、事实忠实度、误拒率和 token 成本，最后通过模型网关灰度。
+| 线上故障 / 训练症状 | 根本原因 | 关键观测指标 | 最小修正动作 |
+| :--- | :--- | :--- | :--- |
+| 离线 Loss 很低，上线复读不停止 | **Chat Template 或 EOS Token 漂移**（训练与 vLLM stop token 不一致） | `finish_reason=length` 占比飙升 | 注册模型时固化 `template_hash` + 探针样本单测比对 |
+| 领域题涨 5%，通用/多轮/代码暴跌 | 过拟合 + 缺少通用数据回放，epoch 或 lr 过大 | 通用回归集掉点、重复率 | 降低 lr / 减至 1-2 epoch，混入 10%-30% 通用回放样本 |
+| DPO 后回答越写越长却没答到点 | 偏好对存在长度偏置，模型发生 **Reward Hacking** | 平均 `output_tokens` 异常翻倍 | 构造“短优 vs 长劣”平衡样本，或切换 SimPO / 长度惩罚 |
+| 正常业务提问被频繁拒答 | 安全正负样本失衡，缺少“看似敏感但合规”的边界负例 | `false_refusal_rate`（误拒率） | 补齐合规边界样本，同时监控有害拒答与正常误拒双指标 |
+| 合并 QLoRA 权重后精度异常下降 | 直接在 4-bit 量化权重上反量化合并引入累积舍入误差 | 合并前后 `Golden Set` Diff | 将 LoRA 合并回原始 BF16 基座权重，再统一做 AWQ/FP8 推理量化 |
+| 多租户共享基座跑微调发生数据串味 | 训练缓存/评测样本/LoRA 路由 Key 未按 `tenant_id` 强隔离 | 审计血缘告警、跨租户关键词命中 | 训练作业命名空间隔离，Adapter 强绑定 `tenant_id` 与 KMS 密钥 |
 
-### DPO / 偏好优化项目
+::: details 进阶深挖：60 秒模拟面试高分作答模板
+**面试官**：“上线一个业务自训的 LoRA 模型，你怎么设计评测与回滚方案？”
 
-可以这样讲：
+- **先定基线对照（12s）**：“任何 LoRA 必须和‘原基座 + 优化 Prompt + RAG’做同口径对比，避免拿弱 Prompt 当稻草人。”
+- **离线五门禁（18s）**：“在 CI/CD 中绑定 `base_hash + adapter_sha256 + dataset_hash + template_hash` 后自动跑五关：业务 `Golden Dataset` 至少净提升 2%、通用与 Schema 回归掉点不超过 1%、安全对抗集越权和泄露为 0、单卡压测 P95 TTFT/TPOT 达标、以及模板探针一致。”
+- **灰度发布（15s）**：“生产先做 Shadow 旁路流量验证稳定性，再按内部账号 -> 5% 低风险租户 -> 25% -> 100% 阶梯放量；若同基座支持多 LoRA 热加载（如 vLLM LoRA serving），可共用显存池免额外起整套副本。”
+- **回滚 SLA（15s）**：“一旦线上出现 `finish_reason=length` 突增、人工转接率升高或 Schema 报错超阈值，模型网关在 60 秒内把路由权重切回上一稳定版本及对应 Prompt 版本，不依赖重新打包镜像。”
+:::
 
-> SFT 后模型能回答，但用户偏好的答案不一定稳定，比如有的回答太长、有的拒答过多。我们从线上 bad case 构造 chosen/rejected 偏好对，rubric 覆盖帮助性、事实性、简洁性和安全边界。先用 DPO 做离线偏好优化，再用 pairwise judge 和人工抽样校准，重点看正常问题误拒率、危险问题拒答率、格式遵循率和用户满意度。没有直接上 PPO，是因为资源和稳定性成本不划算。
+## 五、延伸阅读与关联实验
 
-### MaaS / 模型平台项目
+- **主线与实验**：[L4-04 微调与后训练决策](/learn/l4-mastery/04-finetuning-and-adaptation) | [L4-02 生产评测与 Judge 校准](/learn/l4-mastery/02-production-evals-judge) | [Lab 02 结构化输出与 EDD](/labs/lab02-structured-eval) | [Lab 05 网关与 Judge 校准](/labs/lab05-production-gateway-eval)
+- **微调与对齐专题**：[微调范式](/finetuning/finetuning) | [LoRA / QLoRA](/finetuning/lora) | [RLHF / DPO](/finetuning/rlhf) | [偏好优化方法全景](/finetuning/preference-optimization) | [合成数据](/finetuning/synthetic-data) | [训练框架](/finetuning/training-frameworks)
+- **平台与治理**：[MaaS 平台](/engineering/maas-platform) | [MaaS 生产问答](/interview/maas-production-qna) | [LoRA 多租户 Serving 治理](/interview/lora-adapter-serving-governance-playbook) | [模型网关](/engineering/llm-gateway) | [强化学习基础](/advanced/rl-basics)
 
-可以这样讲：
+## 六、高频面试追问
 
-> 我们把模型调用做成企业统一 MaaS 平台。业务通过 Portal 申请模型和虚拟 Key，网关层统一 OpenAI-compatible API、RPM/TPM 限流、模型路由、fallback、token 计费和审计。模型上架必须经过评测门禁，覆盖 golden set、bad case、安全红队、成本和延迟。模型升级先离线回归，再按租户灰度，线上 trace 回流到评估集，支持一键回滚到旧模型和旧 prompt。
+**Q1：SFT 和 PEFT 是同一层概念吗？**  
+不是。SFT 是**训练目标与数据范式**（回答“学什么行为”），PEFT 是**参数更新方式**（回答“动哪些权重、花多少显存”）。SFT 既可以全参训练，也可以用 LoRA / QLoRA 等 PEFT 完成；同理 DPO 也可以叠在 LoRA 上跑。
 
-## 面试前 30 分钟速背
+**Q2：为什么 SFT 通常只对 assistant 回复算 Loss，且必须保留 EOS token？**  
+对 system/user 设 `ignore_index=-100` 是为了让梯度集中优化“如何回答”而非“拟合用户提问”，防止模型学会复述问题。必须保留 assistant 末尾的 EOS token 参与 Loss，否则模型学不会在合适位置停止，推理时一直生成到 `max_tokens` 截断。
 
-- SFT 是训练目标，PEFT 是训练方式；SFT 可以用 LoRA 做。
-- LoRA 改的是低秩旁路，QLoRA 量化冻结基座，不量化 LoRA 旁路。
-- `r` 不是越大越好，先扩大 target_modules，再调 r、alpha、lr。
-- 微调擅长行为和格式，RAG 擅长新知识、权限和引用。
-- RLHF 是 SFT -> RM -> PPO，DPO 是用偏好对直接优化策略。
-- DPO 简单稳定但离线探索弱；GRPO/RLVR 适合可验证奖励任务。
-- 模型网关管请求治理，MaaS 管平台治理和生命周期。
-- 评测门禁要同时看质量、成本、延迟、安全、回滚。
+**Q3：LoRA 的 `r`、`alpha`、`target_modules` 调整优先级是什么？**  
+**优先级：`target_modules` > 学习率与数据质量 > `r` 与 `alpha`。** 实践表明把覆盖层从仅 `q_proj/v_proj` 扩到全 Attention + FFN（`q/k/v/o/gate/up/down`）的收益，远大于只在 `q/v` 上把 `r` 从 16 拉到 128。常规起步为 `r=8/16/32`、`alpha = 2 * r`（缩放系数 $\alpha / r$）。
 
-## 延伸阅读
+**Q4：LoRA 合并回基座零延迟，那多租户场景为什么不每个租户合并一套权重？**  
+如果 50 个企业租户各有专属 LoRA，合并后需要加载 50 份 14B/70B 完整权重，显存和 GPU 成本线性放大 50 倍。多租户场景应使用 **S-LoRA / vLLM 动态多 LoRA Serving**：共享 1 份冻结基座权重，按请求动态路由对应低秩旁路（单 Adapter 仅数十至数百 MB），牺牲少量额外 Matmul 延迟换取数量级显存节省。
 
-- [LoRA: Low-Rank Adaptation of Large Language Models](https://arxiv.org/abs/2106.09685)
-- [QLoRA: Efficient Finetuning of Quantized LLMs](https://arxiv.org/abs/2305.14314)
-- [Direct Preference Optimization](https://arxiv.org/abs/2305.18290)
-- [Training language models to follow instructions with human feedback](https://arxiv.org/abs/2203.02155)
-- [微调范式](/finetuning/finetuning)
-- [偏好优化方法全景](/finetuning/preference-optimization)
-- [模型网关与多模型路由](/engineering/llm-gateway)
-- [模型评估与幻觉治理](/evaluation/evaluation)
+**Q5：QLoRA 的“三件套”分别解决什么问题？**  
+QLoRA 量化的是**冻结基座**（LoRA 旁路仍为 BF16 训练）。三件套为：**4-bit NF4**（匹配预训练权重近似正态分布的信息论最优分位量化）、**双重量化（Double Quantization）**（对量化常数本身再做 8-bit 量化，每参数再省约 0.37 bit）、**分页优化器（Paged Optimizers）**（借助统一内存防止长序列梯度检查点峰值 OOM）。
+
+**Q6：DPO 的核心直觉是什么，它为什么可能出现 `chosen` 和 `rejected` 概率同时下降？**  
+DPO 消去显式 Reward Model，直接最大化相对参考模型的对数概率差：$\beta \log \frac{\pi_\theta(y_w|x)}{\pi_{\text{ref}}(y_w|x)} - \beta \log \frac{\pi_\theta(y_l|x)}{\pi_{\text{ref}}(y_l|x)}$。由于损失只约束两者的**相对差值**，当 `rejected` 下降极快时，`chosen` 的绝对似然也可能跟着下滑，导致生成质量退化或胡言乱语。缓解方法包括控制学习率与 $\beta$、加入小权重 SFT NLL 正则项（如 DPO + NLL / CPO），或先做同分布 SFT 暖启动。
+
+**Q7：GRPO 相比 PPO 省了什么，在什么业务里最值得上？**  
+GRPO 对同一 prompt 采样一组 $G$ 个回答，用组内奖励的均值和标准差标准化 $\hat{A}_i = \frac{r_i - \text{mean}(r)}{\text{std}(r) + \epsilon}$ 直接充当优势估计，从而**彻底去掉 Critic（价值）模型**，大幅降低显存与训练复杂度。它最适合有**确定性自动验证器（RLVR）**的领域：单元测试代码、可执行 SQL、格式与规则约束严格的结构化任务、数学/逻辑计算。
+
+**Q8：如何设计微调平台的数据血缘（Data Lineage）与合规删除？**  
+每条训练样本记录 `source_uri / tenant_id / license / pii_scan_ver / ingest_ts / consent_scope`，每个数据集快照生成不可变内容哈希 `dataset_hash`，并与训练 Run ID、Adapter SHA256 双向索引。当某客户发起 GDPR/合规删数或撤回授权时，通过血缘图可立即定位受影响的全部 Adapter，触发剔除重训或下线替换。
+
+**Q9：合成数据蒸馏强模型（如用大模型造小模型 SFT 数据）最大的风险是什么？**  
+三大风险：一是**法律与协议合规**（部分闭源 API 服务条款限制用于训练竞品模型）；二是**错误放大与模式坍缩**（强模型偶发幻觉和固定套话被小模型死记）；三是**评测集间接污染**。必须配合去重、自动 Verifier / 拒绝采样（只保留通过验证的轨迹）、多样性采样和人工抽检。
+
+**Q10：MaaS 平台和模型网关（LLM Gateway）的区别怎么一句话讲清？**  
+**模型网关管“单次请求的执行”**（协议统一、鉴权、限流、路由、Fallback、缓存、计费打点）；**MaaS 平台管“模型资产的全生命周期治理”**（模型目录、租户申请审批、配额预算、微调流水线、评测门禁、合规审计、Adapter 版本与事故复盘）。
+
+**Q11：微调模型升级降级时，路由 Fallback 链最容易踩什么坑？**  
+跨模型/跨版本直接切换却**沿用同一套 Prompt 和 Parser**。不同模型（甚至同一模型 SFT 前后）对系统指令权重、Tool Call 语法、JSON 包裹标记（是否带 markdown 代码块）和拒答语气差异明显。因此 Fallback 路由必须绑定 **`(model_version, prompt_version, parser_profile)` 三元组**，并预先跑通降级分支回归测试。
+
+**Q12：企业什么时候该做继续预训练（CPT），而不是直接 SFT/LoRA？**  
+仅当目标领域存在大量**基座几乎没见过的符号体系、专有语言/代码方言或全新大规模语料**（通常十亿至百亿级高质量 Token），且 RAG 无法覆盖基础推理语义时才考虑 CPT；一般企业文档问答、客服话术和工单抽取只需 RAG + 轻量 SFT/LoRA，贸然做 CPT 成本高且极易损伤通用指令遵循能力。

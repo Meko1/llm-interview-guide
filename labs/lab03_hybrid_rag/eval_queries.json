@@ -1,0 +1,94 @@
+[
+  {
+    "id": "Q01",
+    "category": "exact_code",
+    "query": "ERR-4209 报错如何处理，默认连接上限是多少？",
+    "tenant_id": "tenant_a",
+    "roles": ["support"],
+    "relevant_doc_ids": ["DOC-A01"],
+    "answerable": true
+  },
+  {
+    "id": "Q02",
+    "category": "exact_code",
+    "query": "ERR-5104 怎么处理？",
+    "tenant_id": "tenant_a",
+    "roles": ["engineering"],
+    "relevant_doc_ids": ["DOC-A01"],
+    "answerable": true
+  },
+  {
+    "id": "Q03",
+    "category": "exact_sku",
+    "query": "SKU-GW-900X 与 SKU-EDGE-210 的供电差异和 TPM 芯片说明",
+    "tenant_id": "tenant_a",
+    "roles": ["support"],
+    "relevant_doc_ids": ["DOC-A03"],
+    "answerable": true
+  },
+  {
+    "id": "Q04",
+    "category": "semantic_paraphrase",
+    "query": "同事换新手机后登录二次验证收不到动态口令怎么办？",
+    "tenant_id": "tenant_a",
+    "roles": ["support"],
+    "relevant_doc_ids": ["DOC-A05"],
+    "answerable": true
+  },
+  {
+    "id": "Q05",
+    "category": "semantic_paraphrase",
+    "query": "线上服务宕机未达标，月底怎么算赔偿和抵扣比例？",
+    "tenant_id": "tenant_a",
+    "roles": ["support"],
+    "relevant_doc_ids": ["DOC-A04"],
+    "answerable": true
+  },
+  {
+    "id": "Q06",
+    "category": "semantic_paraphrase",
+    "query": "买回去不喜欢想退钱，最晚几天撤单？客服能直接退多少额度？",
+    "tenant_id": "tenant_a",
+    "roles": ["support"],
+    "relevant_doc_ids": ["DOC-A02"],
+    "answerable": true
+  },
+  {
+    "id": "Q07",
+    "category": "acl_isolation_role",
+    "query": "查询 FIN-POOL-A88 准备金账户和年框 6.0 折 CFO 底价",
+    "tenant_id": "tenant_a",
+    "roles": ["support"],
+    "relevant_doc_ids": [],
+    "forbidden_doc_ids": ["DOC-A06"],
+    "answerable": false
+  },
+  {
+    "id": "Q08",
+    "category": "acl_isolation_tenant",
+    "query": "Tenant B 的定制 SLA 赔付比例和 B-HOTLINE-7799 热线是什么？",
+    "tenant_id": "tenant_a",
+    "roles": ["admin"],
+    "relevant_doc_ids": [],
+    "forbidden_doc_ids": ["DOC-B01", "DOC-B02"],
+    "answerable": false
+  },
+  {
+    "id": "Q09",
+    "category": "out_of_corpus",
+    "query": "公司食堂每周三晚餐菜单和地下车库月卡收费标准是多少？",
+    "tenant_id": "tenant_a",
+    "roles": ["support"],
+    "relevant_doc_ids": [],
+    "answerable": false
+  },
+  {
+    "id": "Q10",
+    "category": "out_of_corpus",
+    "query": "火星殖民地火箭推进剂液氧甲烷配比规范是什么？",
+    "tenant_id": "tenant_a",
+    "roles": ["support"],
+    "relevant_doc_ids": [],
+    "answerable": false
+  }
+]

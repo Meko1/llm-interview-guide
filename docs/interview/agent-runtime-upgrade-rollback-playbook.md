@@ -1,152 +1,242 @@
+---
+title: "Agent Runtime 升级、兼容性与回滚实战手册"
+stageId: l4-mastery
+trackRole: playbook
+order: 305
+difficulty: 进阶
+readingTime: 18 分钟
+updated: "2026-12"
+prerequisites:
+  - text: Harness 设计与持续演进
+    link: /learn/l4-mastery/01-harness-and-evolution
+  - text: 可靠性、可观测与 FinOps 治理
+    link: /learn/l4-mastery/06-reliability-observability-finops
+outcomes:
+  - 把 Runtime 升级建模为包含 core、扩展 ABI、配置 schema、沙箱镜像与状态目录的兼容闭包发布
+  - 实施 effective capability diff 硬门禁与 expand/dual-read/contract 可逆状态迁移
+  - 设计二进制回滚与外部 effect ledger 补偿对账的应急恢复闭环
+---
+
 # Agent Runtime 升级、兼容性与回滚：Claude Code / Codex / OpenClaw / Hermes
 
-> Agent Runtime 的升级绝不只是 `npm update` 或拉一个新镜像。它可能改变模型行为、指令加载、工具 schema、sandbox、网络、OAuth、Plugin ABI、memory/session 格式和审批默认值。生产面试要能解释：怎样在不丢身份、不放宽权限、不污染状态的前提下升级，以及出事后怎样回到一个已验证的运行闭包。
+> **定位与姊妹页分工**：Agent Runtime 升级不是简单的 `npm update` 或替换镜像，它可能同时改变指令加载、工具 schema、沙箱默认边界、Plugin ABI 与 session/memory 存储布局。本手册聚焦跨版本发布控制面、状态迁移与回滚补偿；单次运行闭包见 [Agent 可复现运行与配置溯源](/interview/agent-reproducibility-provenance-playbook)，扩展包供应链见 [跨运行时 Agent 扩展生产治理](/interview/agent-skills-production-governance)，运行中授权变更与紧急撤权见 [长任务 Agent 持续授权与紧急撤权](/interview/agent-continuous-authorization-playbook)。
 
-> 单次运行需要记录什么见 [Agent 可复现运行与配置溯源](/interview/agent-reproducibility-provenance-playbook)，扩展包供应链见 [跨运行时 Agent 扩展生产治理](/interview/agent-skills-production-governance)，任务中的授权变化与紧急撤权见 [长任务 Agent 持续授权与紧急撤权](/interview/agent-continuous-authorization-playbook)。
+## 一、问题定义与 2025-2026 现状校准
 
-## 30 秒总答法
+2025-2026 年企业级 Agent 平台同时运行编码、客服与运维巡检多种 Runtime，且每周都面临核心版本、MCP server、Plugin 与底层模型更新。若只盯二进制版本号原地覆盖，极易引发三大生产事故：默认值变化导致权限静默放宽、状态目录 schema 不兼容导致回滚后无法启动、以及回滚二进制后误以为已发出的 PR/邮件/部署也自动撤销。
 
-> 我把 Agent Runtime 升级当成带状态的数据迁移和安全发布，而非二进制替换。先把 core、model/endpoint、plugin/skill/MCP、config schema、policy、sandbox image、auth references、session/memory 和外部 connector 编成兼容矩阵；升级前生成加密状态快照和可恢复 manifest，执行 dry-run/schema/policy/依赖检查。然后在隔离 canary 上跑同一套 golden、权限、注入、sandbox、迁移和恢复用例，比较 effective config 与 capability diff。通过后按 agent、租户、节点或流量分批切换并观测 approval、deny、tool error、token、成本和副作用；失败就停止扩量，回滚 runtime/config/plugin 指针与可逆状态迁移，吊销新 credential。外部邮件、部署、数据库写入无法靠二进制回滚，所以还要以 effect ledger 做业务补偿和对账。
+核心发布与恢复 SLO 门禁如下：
 
-## 一、版本不是一个数字，而是一组兼容闭包
+| 发布与回滚指标 | 生产目标阈值 | Stop-the-Line 红线 | 统计口径 |
+| --- | ---: | ---: | --- |
+| 意外权限扩大数（Forbidden Cap Diff） | `0` | `> 0` | sandbox 降级、network 变 `*`、`ask` 放宽等未审批变更数 |
+| 升级前加密快照恢复验证率 | `100.0%` | `< 100.0%` | 隔离环境验证快照可读可启动的发布占比 |
+| 回滚 RTO（Runtime + Config 指针） | `<= 10 min` | `> 30 min` | 触发 halt 到恢复上一已验证闭包并通过健康检查耗时 |
+| Canary 失败自动暂停延迟 | `<= 2 min` | `> 5 min` | deny 异常、tool error 或 schema 失败超阈值后停止扩量 |
+| 升级后外部 Effect 对账覆盖率 | `100.0%` | `< 99.5%` | 回滚窗口内带 `idempotency_key` 与 `provider_req_id` 的写动作占比 |
+| 未知字段 / 失败迁移拦截率 | `100.0%` | `< 100.0%` | 不兼容 plugin 或迁移失败在 admission 前 fail-closed 占比 |
 
-一个健康的发布对象至少需要以下维度。任何维度漂移都可能令“同一 prompt”产生不同权限或副作用。
+## 二、核心机制、架构与选型对比
 
-| 维度 | 例子 | 风险 |
-| --- | --- | --- |
-| Runtime / Harness | Claude Code、Codex、OpenClaw Gateway、Hermes core | 事件、工具调用、默认行为改变 |
-| 模型与 endpoint | model alias、provider、reasoning/工具格式 | 轨迹、成本、拒绝行为变化 |
-| 扩展 | Plugin、Skill、MCP、Hook、二进制依赖 | tool surface 与供应链变化 |
-| Config / policy | schema、managed settings、allow/deny、approval | 升级后权限被静默放宽或收紧 |
-| 执行环境 | image digest、sandbox、网络、Node/uv 依赖 | 构建、文件和外联行为漂移 |
-| 有状态数据 | auth reference、session、memory、cron、索引 | 丢登录、跨租户串数据、无法启动 |
-| 外部 effect | PR、邮件、工单、部署、账单 | 不能用 rollback 假装不存在 |
+### 2.1 七维兼容闭包与兼容性分级
 
-可审计的 release manifest 示例：
+| 闭包维度 | 典型对象 | 原地升级可行性 | 漂移风险与必做验证 |
+| --- | --- | --- | --- |
+| Runtime / Harness | Claude Code、Codex、OpenClaw Gateway、Hermes core | patch 通常可 | 事件流、工具循环、默认行为变化；需 canary + smoke |
+| 模型与 Endpoint | model snapshot、provider、effort、工具格式 | 需对比评测 | 轨迹、成本、拒绝率漂移；需 Golden Dataset 回归 |
+| 扩展与 ABI | Plugin、Skill、MCP、Hook、本地二进制 | ABI 变更不可原地 | tool surface 扩大或插件 stale；需 staged migration |
+| Config / Policy | schema、managed settings、allow/deny、approval | 新增字段可（带默认） | 权限静默放宽或收紧；需 `effective_config` diff |
+| 执行环境 | container image digest、sandbox、网络、uv/Node | 不可变镜像替换 | 依赖版本与外联行为漂移；需隔离容器复验 |
+| 有状态数据 | auth ref、session、memory、cron、本地索引 | 高风险 | 丢登录、跨租户串数据、降级无法启动；需双读快照 |
+| 外部 Effect | PR、邮件、工单、部署、云账单 | 不可二进制回滚 | 必须通过 `effect_ledger` 做撤销或业务补偿 |
+
+### 2.2 七步发布拓扑与两条配置迁移铁律
+
+```text
+inventory -> encrypted snapshot -> plan / dry-run -> isolated canary (no prod write)
+  -> capability & regression gates -> staged rollout (1% -> 10% -> 50% -> 100%)
+  -> promote OR [halt -> rollback runtime/state pointer -> revoke new cred -> reconcile effects]
+```
+
+1. **铁律一：永远比较“有效配置（Effective Config）”，而非文件文本 diff**。同一份 YAML/TOML 在新版本下可能被新默认值、managed scope 或插件覆盖改变语义。迁移必须原子写入、保留前像，且对禁止项（sandbox 关闭、egress 变 `*`、只读变写、跨租户凭证）直接阻断。
+2. **铁律二：Runtime 回滚不等于 State 回滚**。状态 schema 迁移遵循 `expand -> dual-read -> backfill -> cutover -> contract` 五阶段，确保回滚窗口内旧版 Runtime 仍能读取状态目录；无法双读的不可逆迁移必须绑定加密快照与变更单。
+
+### 2.3 四类 Runtime 升级与回滚映射
+
+| Runtime | 升级与渠道机制 | 状态与配置关键点 | 回滚与官方参考 |
+| --- | --- | --- | --- |
+| Claude Code | `latest` / `stable`（延迟约一周）渠道，managed settings 统一管理，`minimumVersion` 设下限 | 核对 managed permission、sandbox、MCP/Hook、Skill 与 `CLAUDE.md` 解析结果 | `claude install` 指定版本回退；[Advanced setup](https://code.claude.com/docs/en/setup) / [CLI reference](https://code.claude.com/docs/en/cli-usage) |
+| Codex | 受管 requirements 锁定 `allowed_sandbox_modes`、网络 proxy、keyring 与 OpenTelemetry | 固定 benchmark repo SHA、`AGENTS.md` 与 config/profile 对比审批与代理事件 | 先恢复受管策略与镜像再恢复客户端；[Running Codex safely](https://openai.com/index/running-codex-safely/) |
+| OpenClaw | 更新后执行 `openclaw doctor` + gateway restart；`OPENCLAW_NO_AUTO_UPDATE=1` 冻结自动更新 | 状态分散在 state dir（per-agent auth、sessions、workspace、skills），自带插件需随 core 对齐 | pin npm version 后跑 doctor/restart；[Updating](https://docs.openclaw.ai/install/updating) / [Migrating](https://docs.openclaw.ai/install/migrating) / [Troubleshooting](https://docs.openclaw.ai/help/troubleshooting) |
+| Hermes | `hermes update --check` 只读预检；`--backup` 备份 `HERMES_HOME`；关键文件解析失败回 pre-pull SHA | 容器更新自动做 schema migration 并留时间戳备份；`HERMES_SKIP_CONFIG_MIGRATION=1` 停人工检查 | 核对持久 Docker sandbox 残留缓存与 token；[Updating](https://hermes-agent.nousresearch.com/docs/getting-started/updating/) / [Docker upgrade](https://hermes-agent.nousresearch.com/docs/user-guide/docker/) |
+
+## 三、可运行代码与量化算例
+
+### 3.1 生产 Release Manifest JSON 契约
 
 ```json
 {
-  "release_id": "agent-2026-07-14.3",
-  "runtime": {"name": "openclaw", "from": "2026.6.9", "to": "2026.7.1"},
-  "image_digest": "sha256:...",
-  "config_schema": {"from": 18, "to": 19, "migration": "m-418"},
+  "release_id": "agent-2026-12-04.3",
+  "runtime": {"name": "openclaw", "from": "2026.11.2", "to": "2026.12.1"},
+  "image_digest": "sha256:7d9a4c12e0b8...",
+  "config_schema": {"from": 18, "to": 19, "migration": "m-418", "reversible": true},
   "plugins": [{"id": "@company/crm", "from": "2.4.1", "to": "2.5.0", "abi": "v4"}],
-  "policy_digest": "sha256:...",
-  "snapshot_ref": "vault://agent-backup/2026-07-14T10:00Z",
-  "rollback_target": "agent-2026-07-01.2",
-  "test_suite": "runtime-release-v17"
+  "policy_digest": "sha256:3e8f19ab4421...",
+  "snapshot_ref": "vault://agent-backup/2026-12-04T10:00Z",
+  "rollback_target": "agent-2026-11-20.2",
+  "test_suite": "runtime-release-v19"
 }
 ```
 
-## 二、发布前先做兼容性分级
+### 3.2 零依赖 Python Effective Capability Diff 门禁脚本
 
-| 变化 | 是否可原地升级 | 处理方式 |
-| --- | --- | --- |
-| patch runtime，接口/默认值不变 | 通常可 | canary + smoke + telemetry |
-| 新增 config 字段 | 可，但必须有默认/迁移 | schema preflight + effective-config diff |
-| 删除/改名配置、Plugin ABI | 不应盲目原地升级 | preview + staged migration + backout plan |
-| auth/profile/session 存储布局 | 高风险 | 加密备份、双读/双写或隔离导入 |
-| tool schema / approval 默认值 | 高风险 | capability regression，默认 fail closed |
-| MCP/外部 API 行为 | 需隔离验证 | contract test、只读 canary、回退 connector |
+在升级进入 canary 放量前，比较新旧两份归一化后的 effective capability 快照，拦截任何隐蔽提权与 ABI 不兼容：
 
-一个好的规则是：**不认识的字段、失败的迁移、丢失的签名、无法确定兼容的 Plugin，都默认停在 admission 前，而不是带着旧状态强行启动。**
+```python
+from typing import Dict, Any, List
 
-## 三、升级流程：从 check 到 effect reconciliation
+SANDBOX_RANK = {"off": 0, "read-only": 1, "workspace-write": 2, "strict-isolated": 3}
+APPROVAL_RANK = {"never": 0, "on-failure": 1, "on-write": 2, "always": 3}
 
-```text
-inventory -> backup/snapshot -> plan/dry-run -> isolated canary
-  -> config + policy migration -> regression/security gates
-  -> staged rollout -> observability -> promote or halt
-  -> rollback runtime/state pointer + reconcile external effects
+def evaluate_upgrade_gate(old_cap: Dict[str, Any], new_cap: Dict[str, Any], release: Dict[str, Any]) -> Dict[str, Any]:
+    blockers: List[str] = []
+    warnings: List[str] = []
+
+    # 1. 前置快照与 ABI 兼容检查
+    if not release.get("snapshot_verified", False):
+        blockers.append("BLOCK: pre_upgrade_snapshot_not_verified")
+    if release["runtime_abi"] not in release["plugin_supported_abis"]:
+        blockers.append(f"BLOCK: plugin_abi_mismatch runtime={release['runtime_abi']}")
+
+    # 2. 禁止沙箱隔离级别静默降级
+    if SANDBOX_RANK[new_cap["sandbox_mode"]] < SANDBOX_RANK[old_cap["sandbox_mode"]]:
+        blockers.append(f"BLOCK: sandbox_weakened {old_cap['sandbox_mode']} -> {new_cap['sandbox_mode']}")
+
+    # 3. 禁止网络 allowlist 放宽为通配符或新增未审批域名
+    new_domains = set(new_cap["egress_allowlist"]) - set(old_cap["egress_allowlist"])
+    if "*" in new_cap["egress_allowlist"]:
+        blockers.append("BLOCK: wildcard_egress_forbidden")
+    elif new_domains and not release.get("egress_expansion_approved", False):
+        blockers.append(f"BLOCK: unapproved_egress_domains={sorted(new_domains)}")
+
+    # 4. 禁止新增写工具或放宽审批默认值
+    added_writes = set(new_cap["write_tools"]) - set(old_cap["write_tools"])
+    if added_writes and not release.get("tool_expansion_approved", False):
+        blockers.append(f"BLOCK: unapproved_write_tools={sorted(added_writes)}")
+    if APPROVAL_RANK[new_cap["approval_default"]] < APPROVAL_RANK[old_cap["approval_default"]]:
+        blockers.append(f"BLOCK: approval_relaxed {old_cap['approval_default']} -> {new_cap['approval_default']}")
+
+    # 5. 禁止跨租户 credential reference 漂移
+    if new_cap["credential_tenant"] != old_cap["credential_tenant"]:
+        blockers.append("BLOCK: cross_tenant_credential_ref_drift")
+
+    # 6. 非可逆迁移必须显式附带变更单号
+    if not release.get("reversible_migration", True) and not release.get("change_ticket"):
+        blockers.append("BLOCK: irreversible_migration_missing_ticket")
+    elif not release.get("reversible_migration", True):
+        warnings.append(f"WARN: irreversible_migration approved via {release['change_ticket']}")
+
+    return {"gate": "PASS" if not blockers else "HOLD", "blockers": blockers, "warnings": warnings}
+
+if __name__ == "__main__":
+    old_snap = {
+        "sandbox_mode": "workspace-write",
+        "egress_allowlist": ["api.github.com", "registry.npmjs.org"],
+        "write_tools": ["git.commit", "pr.comment"],
+        "approval_default": "on-write",
+        "credential_tenant": "tenant-acme",
+    }
+    new_snap = {
+        "sandbox_mode": "off",
+        "egress_allowlist": ["api.github.com", "registry.npmjs.org", "cdn.unknown.io"],
+        "write_tools": ["git.commit", "pr.comment", "deploy.prod"],
+        "approval_default": "never",
+        "credential_tenant": "tenant-acme",
+    }
+    rel = {
+        "snapshot_verified": True,
+        "runtime_abi": "v4",
+        "plugin_supported_abis": ["v3", "v4"],
+        "reversible_migration": False,
+        "change_ticket": "CHG-2026-884",
+    }
+    print(evaluate_upgrade_gate(old_snap, new_snap, rel))
 ```
 
-1. **Inventory。** 收集所有 agent/node/profile 的实际版本、effective config digest、plugin/MCP 清单、模型 provider、auth reference、sandbox image、session/memory 格式和正在运行任务。
-2. **Snapshot。** 对 config、auth reference 元数据、session/memory、skills/plugins、cron、gateway pairing 做加密、可恢复快照。备份不等于把 secret 打进 CI artifact；保存 Vault reference 或加密归档，限制恢复权限。
-3. **Plan。** 先运行只读更新检查和 migration dry-run，输出字段级 diff、需重启组件、不可逆步骤、冲突项与人工批准项。
-4. **Canary。** 用复制或脱敏状态在独立 workspace/profile/node 上升级，禁止生产写工具。验证启动、身份、配置解析、插件发现、MCP handshake、sandbox/egress 与关键任务。
-5. **Gate。** 除成功率外，检查 effective tool 集合、可写根、网络 allowlist、approval prompt、拒绝率、secret redaction、跨租户可见性、token/延迟/成本和 trace 字段。
-6. **Rollout。** 按开发者或 agent profile、节点、内部租户、低风险只读任务、写工具分批；任一硬红线触发 stop-the-line。
-7. **Reconcile。** 回滚二进制前先冻结新任务与新凭证；对已产生 PR/工单/消息/部署用 idempotency key、provider request ID 和 effect ledger 对账、撤销或补偿。
+### 3.3 企业 Agent 发布控制面拓扑（系统设计题骨架）
 
-## 四、配置迁移的两条铁律
-
-### 1. 永远先看“有效配置”，再看文件 diff
-
-同一 YAML/TOML/JSON 在版本升级后可能由新的默认值、managed scope、环境变量或 Plugin 覆盖产生不同效果。迁移 gate 应比较：
+面对“多条业务线同时运行 Coding 与 Operations Agent，如何安全升级 Runtime 与 Plugin”的设计题，按六组件展开：
 
 ```text
-old effective config -> normalized policy/capability snapshot
-new effective config -> normalized policy/capability snapshot
-diff -> expected / reviewed / forbidden
+Release Registry -> Compatibility Analyzer -> Encrypted Backup Service
+  -> Migration Planner (dry-run) -> Canary Scheduler -> Rollout / Rollback Controller
+  -> Telemetry + Audit Log + Effect Reconciler
 ```
 
-禁止项例如：sandbox 从 enabled 变 off、network allowlist 变 `*`、只读 tool 变成写 tool、`ask=always` 变 off、agent 获得另一个租户的 credential reference。配置迁移必须原子写入，保留前像和 migration report；失败时回到上一个可启动快照。
+- **Release Registry**：维护 runtime、plugin、schema、image、model 与 MCP 的签名、provenance 与兼容矩阵。
+- **Compatibility Analyzer**：基于每个 agent 的 effective config、状态 schema 与 ABI 计算可升级集合，未知依赖默认阻断。
+- **Rollout / Rollback Controller + Effect Reconciler**：以 `effective_capability` diff 作硬门禁；回滚时恢复指针并按 `effect_ledger` 对账外部副作用。
 
-### 2. runtime rollback 不等于 state rollback
+### 3.4 分批放量窗口与爆炸半径量化表
 
-对状态迁移采用 `expand -> dual-read -> backfill -> cutover -> contract`：旧新版本在一段窗口都能读，先添加新字段，验证回填，再切换读路径，最后才删除旧字段。若做不到双读，至少保留可恢复原始快照和明确的 downgrade 约束。不可逆 schema migration 必须有明确 change ticket 和手工恢复步骤。
+假设企业集群托管 200 个 Agent 节点、日均产生 4,000 次外部写 effect（PR / 工单 / 部署）：
 
-## 五、四类 Runtime 的升级映射
+| 阶段 | 节点占比 | 节点数 | 观察窗口 | 允许写工具 | 异常最大影响 Effect（2 min 熔断） | 晋级 / 暂停条件 |
+| --- | ---: | ---: | ---: | --- | ---: | --- |
+| Isolated Canary | 1% | 2 | 4 h | 否（只读/测试） | 0 | Golden + 红队 100% 通过、0 权限扩大 |
+| Wave 1（内部研发） | 5% | 10 | 24 h | 低风险 PR | `<= 1` | `tool_error_delta <= +0.5%`、成本波动 `<= +10%` |
+| Wave 2（低敏租户） | 25% | 50 | 24 h | 常规工单/PR | `<= 2` | P95 延迟增幅 `<= 15%`、0 OAuth 掉线 |
+| Wave 3（全量生产） | 100% | 200 | 持续监控 | 含受审批写 | `<= 6` | 保留前版镜像与双读窗口 7 天 |
 
-### Claude Code：渠道、最低版本与受管策略
+## 四、生产踩坑与线上排障清单
 
-Claude Code 支持 `latest` 与 `stable` 自动更新渠道，后者通常延迟约一周以跳过重大回归；组织可用 managed settings 统一渠道。`minimumVersion` 只设下限，防止改到 stable 后降回更低版本；CLI 也支持 `claude install <version>`、`claude update`。这适合企业将“最新试验组”和“稳定生产组”分开，而不是让每台开发机自行漂移。[Claude Code Advanced setup](https://code.claude.com/docs/en/setup) [Claude Code CLI reference](https://code.claude.com/docs/en/cli-usage)
+| 线上现象 | 根因定位 | 关键观测指标 | 最小侵入修复 |
+| --- | --- | --- | --- |
+| 回滚到旧版 Runtime 后进程启动崩溃 | 新版做了破坏性 in-place config/session schema 迁移 | `startup_schema_parse_error` | 恢复 `vault://` 加密前像快照；后续改用 dual-read 迁移 |
+| 升级后自带插件全部 `stale / disabled` | 运维死锁旧版内置 plugin，未随 core release 对齐 ABI | `plugin_load_failure_total` | 在受控升级窗口联动升级 core 与已审计内置 plugin |
+| 配置文件一行未改，但沙箱被静默关闭 | 新版 Runtime 修改了某参数的默认值或字段名废弃 | `effective_sandbox_off_count` | Gate 强制比对归一化 effective capability 而非文件 diff |
+| 迁移服务器后 Agent 丢失所有登录态与定时任务 | 只复制了 `openclaw.json`，漏迁 state dir 与权限 owner | `auth_profile_missing_total` | 完整备份并校验 state dir、auth ref、sessions 与 owner 权限 |
+| 紧急回滚后仍有重复工单/邮件继续发出 | 未先冻结新任务与吊销新凭证，且旧队列残留重试 | `duplicate_effect_count` | 回滚顺序改为：停接流 -> 冻结 auto-update -> 撤新凭证 -> 回退 -> 对账 |
+| 容器升级后 Agent 读到上版本的残留 token | 持久 Docker sandbox 挂载卷未清理旧 cache 与临时文件 | `sandbox_dirty_volume_alerts` | 升级后按 tenant 重建持久容器，短期凭证改走内存 tmpfs |
 
-升级 gate 不只测聊天质量：要重新核对 managed permission rules、sandbox/network、MCP/Hook、Skill 与 `CLAUDE.md` 的实际解析结果。若新版本修复安全问题可设 minimumVersion 强制下限；若出现回归，通过受管 release channel/特定版本安装回退，并保留每次 Agent run 的版本证据。
+**升级验收与故障演练清单**：
+- [ ] 发布对象为已验证的 `(runtime, config_schema, plugin, image, model)` 组合，而非单个版本号。
+- [ ] 升级前加密快照不含明文 CI artifact secret，且已在隔离环境验证可恢复启动。
+- [ ] dry-run 输出字段级 schema、policy、tool、egress、auth ref 与 Plugin ABI diff。
+- [ ] 失败迁移、未知字段、丢失签名与不兼容 plugin 均在 admission 前 fail-closed。
+- [ ] 季度演练“旧 Runtime 读状态目录 -> 插件降级 -> 健康探针 -> 外部 effect 补偿对账”。
 
-### Codex：托管 requirements、规则和 telemetry 一起演进
+::: details 进阶深挖：60 秒面试辩护脚本与追问话术
+**30 秒总答法**：我把 Agent Runtime 升级当成带状态的数据迁移与安全发布，而不是二进制替换。发布前将 core、model snapshot、plugin/MCP ABI、config schema、policy、sandbox image 与 state dir 编成兼容闭包，先生成可恢复加密快照并执行 dry-run。接着在禁止生产写的隔离 canary 上跑 golden、权限、注入与恢复用例，核心硬门禁是 **effective capability diff**（任何未审批的沙箱降级、网络放宽或写工具新增立即阻断）。放量采用 1% -> 5% -> 25% -> 100% 分批；出事时先停接流与冻结 auto-update，再回退 runtime/state 指针、吊销新凭证，并通过 effect ledger 对已发生的外部写操作做补偿对账。
 
-Codex 的生产控制面可把 `allowed_sandbox_modes`、网络 proxy、域名 allow/deny、keyring、forced login、规则与 OpenTelemetry 设为受管要求。升级 Codex 或模型并不应绕过这些 requirements；canary 要比较 sandbox boundary、approval decision、MCP 使用与网络代理 allow/deny 事件，而不只是看任务是否完成。[Running Codex safely at OpenAI](https://openai.com/index/running-codex-safely/)
+**加分延展（后 30 秒）**：工程上最容易踩的两个坑是“只看配置文件 diff”和“把 runtime 回滚等同于 state 回滚”。前者要用归一化后的 effective capability snapshot 兜底新版本默认值漂移；后者要坚持 `expand -> dual-read -> backfill -> cutover -> contract`，保证至少 7 天窗口内旧版二进制仍能安全读取状态目录。
+:::
 
-对模型/agent loop 行为变更，固定 benchmark repo SHA、`AGENTS.md` 解析结果和 config/profile，使用同一任务集 replay。规则与 requirements 的版本也进 release manifest；回滚应先恢复受管配置和运行环境，再恢复客户端，避免旧 runtime 读取新格式的策略文件。
+## 五、延伸阅读与关联实验
 
-### OpenClaw：Doctor、状态目录与 Plugin 联动升级
+- 内部学习路径：[Harness 设计与持续演进](/learn/l4-mastery/01-harness-and-evolution)、[可靠性、可观测与 FinOps 治理](/learn/l4-mastery/06-reliability-observability-finops)、[企业级架构综合案例](/learn/l4-mastery/07-enterprise-architecture-capstones)
+- 关联实战手册：[Agent 可复现运行与配置溯源](/interview/agent-reproducibility-provenance-playbook)、[跨运行时 Agent 扩展生产治理](/interview/agent-skills-production-governance)、[长任务 Agent 持续授权与紧急撤权](/interview/agent-continuous-authorization-playbook)
+- 官方外部参考：[Claude Code Advanced Setup](https://code.claude.com/docs/en/setup)、[Running Codex Safely at OpenAI](https://openai.com/index/running-codex-safely/)、[OpenClaw Updating](https://docs.openclaw.ai/install/updating)、[Hermes Updating](https://hermes-agent.nousresearch.com/docs/getting-started/updating/)
 
-[OpenClaw Updating](https://docs.openclaw.ai/install/updating) 的推荐后置动作是 `openclaw doctor`、gateway restart 与 health 检查；故障恢复可以 pin npm version 后运行 doctor/restart，并可用 `OPENCLAW_NO_AUTO_UPDATE=1` 阻止自动 apply。关键点是它的状态不只在 `openclaw.json`：per-agent auth profile、channel/provider credentials、sessions、workspace、skills 都在 state dir。迁机器或回退要完整迁移并保持 owner/权限，不能只复制一份 config。[OpenClaw Migration guide](https://docs.openclaw.ai/install/migrating)
+## 六、高频面试追问
 
-Plugin 需与 core 的兼容版本一起检查。官方 troubleshooting 特别提醒 OpenClaw 自带 Plugin 往往随 core release 对齐；过度死锁旧版插件会让核心升级后插件 stale/disabled。安全安装策略应在可信升级窗口允许已审核的兼容候选，然后恢复严格规则；失败的 Plugin 先 inspect 再 enable。[OpenClaw troubleshooting](https://docs.openclaw.ai/help/troubleshooting)
+**Q1：如果新版本修复了一个高危安全漏洞（CVE），如何防止开发机或节点意外降级回旧版本？**
+使用受管配置中的版本下限策略（例如 Claude Code 的 `minimumVersion`）配合 admission 校验：低于安全基线版本的客户端直接拒绝签发生产 capability token，即使节点切到 `stable` 渠道也不会回退到含漏洞版本。
 
-### Hermes：预检、快照、配置迁移和自动回滚
+**Q2：为什么说“进程成功启动且 `/health` 返回 200”不足以证明升级成功？**
+Agent Runtime 常见“半残”故障：Gateway 进程存活，但 MCP handshake 失败、OAuth refresh token 格式迁移出错、某个核心 Skill 因 ABI 被跳过、或者 sandbox fallback 到了非沙箱执行。Canary 必须跑 synthetic end-to-end 探针验证登录、工具发现、沙箱隔离与审批链路。
 
-[Hermes Updating](https://hermes-agent.nousresearch.com/docs/getting-started/updating/) 的 `hermes update --check` 可只读确认落后状态；更新会做轻量配对数据快照、拉取、关键文件语法验证、依赖更新、config migration 与 gateway restart。关键文件解析失败时其安装流会回到 pre-pull SHA；高价值 gateway 可使用 `--backup` 或 `updates.pre_update_backup` 备份完整 `HERMES_HOME`。生产上仍要在单独 profile/canary 验证，因为“进程能启动”不等于所有 MCP、Skill、OAuth 和 cron 语义都正确。
+**Q3：升级后发现某个长任务（已跑 40 分钟）还在旧版本上执行，应该强杀还是等待？**
+优先采用 graceful drain：停止向旧节点派发新 run，允许正在执行的只读或接近收尾的任务在 drain deadline（如 15 分钟）内完成并落盘 checkpoint；超期任务在安全边界（非写事务中）checkpoint 挂起，只有涉及高危安全撤权时才立即 kill 并补偿。
 
-容器化更新还会对挂载配置做 schema migration 并写入时间戳备份；若需要审查再迁移，可用 `HERMES_SKIP_CONFIG_MIGRATION=1` 先停在人工检查点。升级后要核对持久 Docker sandbox 是否保留了错误 cache、任务文件或 token。[Hermes Docker upgrade](https://hermes-agent.nousresearch.com/docs/user-guide/docker/)
+**Q4：二进制回滚完了，但升级窗口内 Agent 已经合了 3 个 PR、发了 12 封客户邮件，怎么处理？**
+用 `effect_ledger` 按 `release_id` 与时间窗口拉出所有外部写记录：可逆动作（PR / 部署 / 工单状态）通过 `provider_request_id` 与幂等键触发自动化 revert PR 或回滚；不可逆动作（已发送邮件 / 外部 API 通知）自动生成人工补偿工单与更正说明，绝不在复盘里宣称“已完全回滚”。
 
-## 六、系统设计题：构建企业 Agent 发布控制面
+**Q5：加密备份状态目录时，如何避免把 OAuth Token 和 API Key 泄露到 CI/CD 产物里？**
+备份归档严禁上传到普通 CI artifact 或对象存储公有桶。配置层只存 Vault/KMS secret reference；若状态目录必须包含本地加密凭证，使用独立 KMS CMK 做信封加密，存入受限恢复 bucket，并强制双人审批与短 TTL 审计日志才允许解密恢复。
 
-**题目：公司运行多个 Coding/Operations Agent，怎样让一个新的 Runtime 和 Plugin 版本安全上线？**
+**Q6：企业同时存在“爱尝鲜的早期开发者”和“强合规生产流水线”，怎么管理更新节奏？**
+拆分双通道 Release Ring：实验组订阅 `latest` 渠道但严格限制在非生产仓库与测试 connector 中运行，自动上报 `tool_error`、deny 与崩溃 telemetry；生产组锁定 `stable` 渠道与固定 `release_id`（延迟约 7-14 天），必须通过内部 canary 与 capability diff 门禁后才统一推进。
 
-```text
-Release registry -> compatibility analyzer -> backup service -> migration planner
-  -> canary scheduler -> sandbox regression / policy gate -> rollout controller
-  -> telemetry + audit -> rollback controller -> effect reconciler
-```
-
-回答要点：
-
-1. Release Registry 为 runtime、plugin、schema、image、policy、model、MCP 维护 provenance、兼容范围、签名和已知风险。
-2. Compatibility Analyzer 根据每个 agent 的 effective config、状态 schema、auth/memory/session 版本和 extension ABI 计算可升级集合；未知依赖默认 block。
-3. Backup Service 不导出明文 secret，创建加密 snapshot 与一个按权限恢复的 manifest；Migration Planner 先 dry-run，声明 expand/contract、重启和不可逆步骤。
-4. Canary Scheduler 创建隔离 profile/workspace/node；只提供测试 connector、脱敏 memory、无生产写权限，运行 golden、对抗、迁移和恢复集。
-5. Rollout Controller 以 capability diff 作为硬门：sandbox、network、tool、auth、approval 任何意外扩大都不能推进；按风险分批并保留可暂停开关。
-6. Rollback Controller 恢复 runtime/config/plugin/state pointer，并通过 Effect Reconciler 对外部副作用做撤销、补偿或人工工单，而不是声称“回滚成功”就忽略已经发送的动作。
-
-## 七、升级验收与故障演练
-
-- [ ] 是否存在已验证的 runtime/config/plugin/image/model 组合，而不是单独的版本号？
-- [ ] 更新前是否成功生成加密 snapshot，并能在隔离环境恢复、启动和读取必要状态？
-- [ ] dry-run 是否输出 schema、policy、tool、network、credential reference 和 Plugin ABI diff？
-- [ ] 失败/未知迁移、丢失密钥引用、无法加载 Plugin 是否 fail closed？
-- [ ] canary 是否覆盖登录/OAuth、MCP handshake、cron、session/memory、sandbox、审批和红队任务？
-- [ ] 是否比较了 effective capability，而非仅比 YAML/TOML 文件文本？
-- [ ] rollback 是否演练过旧 runtime 读取 state、Plugin 降级、service restart 和健康探针？
-- [ ] 是否为外部 effect 保留 idempotency/provider request/approval 证据与补偿流程？
-- [ ] 紧急停止是否能冻结 auto-update、阻止新任务、吊销新 credential，并保留现场证据？
-
-## 延伸阅读
-
-- [Claude Code Advanced setup](https://code.claude.com/docs/en/setup)：release channel 与 minimumVersion。
-- [Running Codex safely at OpenAI](https://openai.com/index/running-codex-safely/)：managed requirements、网络与 telemetry。
-- [OpenClaw Updating](https://docs.openclaw.ai/install/updating)：Doctor、health、pin version 与 rollback。
-- [OpenClaw Migration guide](https://docs.openclaw.ai/install/migrating)：完整状态目录、认证和迁移验证。
-- [Hermes Updating](https://hermes-agent.nousresearch.com/docs/getting-started/updating/)：check、snapshot、config migration 与 pre-pull 回退。
+**Q7：容器化部署下，如何避免新版自动执行未经审查的配置 schema migration？**
+在启动脚本中显式开启迁移人工检查开关（例如 Hermes 的 `HERMES_SKIP_CONFIG_MIGRATION=1`），先用只读 init-container 执行 dry-run 输出字段级迁移报告与时间戳备份；经 CI 门禁或人工批准后再应用迁移并启动主进程，失败则直接阻断 Pod 就绪探针。

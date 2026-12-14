@@ -1,5 +1,9 @@
 # Agent 基础与框架
 
+::: tip 对应四阶段主线与可运行实验
+系统学习 Workflow vs Agent 决策边界、MCP / A2A 协议、2026 主流多语言框架对比与 Harness 工程，请见 **[L3-02 Workflow vs Agent](/learn/l3-advanced/02-workflows-vs-agents)**、**[L3-04 工具与 MCP / A2A](/learn/l3-advanced/04-tools-mcp-a2a)** 与 **[Lab 04 手写 Agent 循环与 MCP Server](/labs/lab04-agent-mcp-loop)**。
+:::
+
 > Agent（智能体）让大模型从「会说」走向「会做」，是当前最有商业价值、面试最热的方向。本文深入讲清 Agent 的定义与自主性、四大核心组件、ReAct 等经典范式、控制循环、可靠性工程与主流框架。进阶范式与多 Agent 见 [多 Agent](/agent/multi-agent)，工作流对比见 [AI 工作流 vs Agent](/agent/workflow)。
 
 ## 一、什么是 LLM Agent？

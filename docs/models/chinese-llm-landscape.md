@@ -1,147 +1,163 @@
+---
+title: "中文大模型生态全景：厂商矩阵、开源系谱、数据集与中文基准"
+stageId: l2-foundation
+trackRole: deep-dive
+order: 223
+difficulty: 基础
+readingTime: 24 分钟
+updated: "2026-12"
+prerequisites:
+  - text: 经典模型盘点与架构谱系
+    link: /models/classic-models
+  - text: LLaMA 与 Qwen 架构演进
+    link: /models/llama-qwen
+  - text: 模型评估与幻觉治理
+    link: /evaluation/evaluation
+outcomes:
+  - 能够按开源生态、推理性价比、ToB 私有化、ToC 流量、多模态与端侧六个维度清晰分类国产厂商
+  - 能够解释中文开源生态从“LLaMA 扩词表”演进为“Qwen / DeepSeek 原生底座”的结构原因
+  - 能够设计“开源底座 + 可选 CPT + SFT/对齐 + RAG”的垂直行业（医疗/法律/金融）落地配方
+  - 能够准确区分 C-Eval、CMMLU、AGIEval、SuperCLUE、OpenCompass 与 EvalScope，并规避刷榜与污染陷阱
+---
+
 # 中文大模型生态全景
 
-> 国内面试有一类高频问题是「你了解国产大模型吗？各家有什么特点？中文评测用什么基准？」。本文参考 [Awesome-Chinese-LLM](https://github.com/HqWu-HITCS/Awesome-Chinese-LLM)（GitHub 20k+ Star 的中文 LLM 资料集）的分类体系，系统盘点**国内厂商模型矩阵、开源系谱、垂直领域模型、中文数据集与中文评测基准**。单个模型架构细节见 [LLaMA 与 Qwen 架构演进](/models/llama-qwen)、[DeepSeek 专题](/models/deepseek)、[2025-2026 前沿模型盘点](/models/frontier-models-2025)。
+::: tip 对应主线章节
+把模型选型与成本路由、评测门禁落到真实中文业务系统，请见 **[L2-04 评测驱动开发](/learn/l2-foundation/04-eval-driven-dev)** 与 **[L2-05 服务架构与路由](/learn/l2-foundation/05-service-architecture)**。
+:::
 
-## 面试先背这几句话
+> **定位与姊妹页分工**：本页聚焦 **国内中文大模型产业格局、开源底座系谱、垂直行业落地范式、中文数据集与评测工具链**。逐代架构拆解见 [LLaMA 与 Qwen 架构演进](/models/llama-qwen) 与 [DeepSeek 专题](/models/deepseek)；全球旗舰对比见 [2025-2026 前沿模型盘点](/models/frontier-models-2025)；国产硬件适配见 [国产算力与国产化适配](/inference/domestic-ai-stack)。
 
-- 国产大模型第一梯队：**DeepSeek（性价比+推理）、Qwen（开源生态最全）、GLM（智谱，ToB 落地多）、Kimi（长上下文起家）、豆包（字节，C 端体量大）**。
-- 开源看 **Qwen 系谱**：国内外大量模型基于 Qwen 底座二次训练，衍生生态类似海外的 LLaMA。
-- 中文评测基准：**C-Eval / CMMLU 考中文知识，SuperCLUE 综合榜，OpenCompass 是最常用的开源评测框架**。
-- 垂直领域（医疗/法律/金融）模型的通用套路：**开源底座 + 领域语料继续预训练（可选）+ 领域 SFT + RAG 补事实**。
-- 数据集三类：预训练语料（WuDao/SkyPile/WanJuan）、SFT 指令集（BELLE/COIG/Firefly）、偏好数据（面向 RLHF/DPO）。
+## 一、2025-2026 现状校准：从“百模大战”到“全面开源与极卷性价比”
 
-## 一、国内厂商模型矩阵
+2023 年国内经历“百模大战”后，到 2025–2026 年市场已高度收敛为**开源旗舰引领 + 云厂 API 价格战 + 垂直场景深耕**三大特征：
 
-### 1.1 第一梯队（2025-2026 视角）
+1. **中国开源权重站上全球第一梯队**：**DeepSeek（V3/R1）**、**Qwen（2.5/3 全家桶）**、**GLM（4.5+）**、**Kimi（K2 开源 1T MoE）**、**MiniMax（M1/01 线性混合注意力）** 与 **ERNIE（转向开源）** 彻底改写了“开源看海外”的旧格局。
+2. **选型关键从“通用聊天”转向“Agent 工具调用 + 编码 + 合规落地”**：纯中文百科问答已严重同质化，企业面试与真实采购最看重的是 **长上下文忠实度、复杂多轮 Function Calling 稳定性、代码能力、国产算力适配（昇腾/海光）与单位 Token TCO**。
+3. **垂直行业抛弃“从零重训”，收敛到“底座 + 轻微调 + RAG”**：医疗、法律、金融普遍不再盲目从零预训练，而是用最新强底座（Qwen3 / DeepSeek 蒸馏版）配合外部知识库、规则校验与领域精标 SFT。
 
-| 厂商 | 代表模型 | 特点与定位 |
-| --- | --- | --- |
-| DeepSeek（深度求索） | DeepSeek-V3 / R1 系列 | MLA + MoE 极致性价比；R1 推理模型出圈；开源权重+论文透明度高 |
-| 阿里（通义） | Qwen 2.5 / Qwen 3 系列 | **开源生态最完整**：从 0.5B 到百 B 级、Base/Instruct/Coder/VL/Audio 全家桶；国内外二次开发首选底座 |
-| 智谱 AI | GLM-4 / GLM-4.5 系列 | 清华系；ToB 私有化部署案例多；早期 ChatGLM-6B 是中文开源启蒙模型 |
-| 月之暗面 | Kimi（K 系列） | 长上下文起家（率先 20 万字）；K 系列推理模型；C 端助手活跃 |
-| 字节跳动 | 豆包（Doubao）/ Seed 系列 | C 端日活最大之一；火山引擎 ToB 输出；价格战主要发起者 |
-| 腾讯 | 混元（Hunyuan） | 深度绑定微信/腾讯系产品；开源了混元部分权重与 3D/视频生成模型 |
-| 百度 | 文心（ERNIE） | 最早发布中文类 ChatGPT 产品（文心一言）；2025 年起转向开源 |
-| MiniMax | abab / MiniMax-01 系列 | 多模态与语音强；线性注意力大规模落地的探索者（见 [线性注意力与混合架构](/basics/linear-attention)） |
-| 阶跃星辰 | Step 系列 | 多模态路线（Step-1V / 语音 / 视频理解） |
-| 上海 AI Lab | InternLM（书生）系列 | 科研背景；配套 **OpenCompass 评测 / LMDeploy 部署 / XTuner 微调** 全工具链 |
+## 二、国内主流模型厂商矩阵（按定位维度分类）
 
-### 1.2 其他重要玩家
+| 厂商 | 代表模型系列 | 开源策略 | 核心技术标签与生态优势 | 典型适用场景 |
+| --- | --- | --- | --- | --- |
+| **DeepSeek（深度求索）** | DeepSeek-V3 / R1 系列 | 开放权重（MIT） | MLA 极致 KV 压缩、细粒度 MoE、FP8 训练、GRPO 推理 | 高性价比推理 API、私有化旗舰、蒸馏教师 |
+| **阿里（通义）** | Qwen 2.5 / Qwen 3 全家桶 | **全面开源（主力 Apache 2.0）** | 0.6B–235B 全尺寸 + VL/Audio/Coder/Emb/Rerank，152K 词表 | **国内外微调与私有化默认首选底座** |
+| **智谱 AI** | GLM-4 / GLM-4.5+ | 开源 + 商用 API | Agent / 编码与工具调用强、ToB 政企私有化经验深 | 企业 Agent、政企私有化部署 |
+| **月之暗面** | Kimi / Kimi K2 | K 系列开放权重 + API | 长上下文先驱；K2 探索超大规模 MoE + MuonClip 优化器与 Agentic 能力 | 长文档分析、复杂 Agent 工具链 |
+| **字节跳动** | 豆包（Doubao）/ Seed 系列 | 主力闭源 API + 部分研究开源 | C 端日活体量领先、火山引擎高并发低价 API、verl/DAPO 开源贡献大 | 高并发低成本云端 API、多模态交互 |
+| **MiniMax** | MiniMax-01 / M1 系列 | 开放权重 + API | **Lightning 线性注意力 + MoE 混合架构**、百万级长上下文、语音强 | 超长上下文推理、实时语音/娱乐 |
+| **腾讯** | 混元（Hunyuan） | 部分开源 + 闭源 | 微信/游戏生态融合，3D 生成与视频/多模态模型开源活跃 | 社交/内容生态、3D 与视觉生成 |
+| **百度** | 文心（ERNIE 4.5+） | 2025 起开放部分权重 + 云 API | 中文知识图谱积累、千帆平台与昆仑芯软硬协同 | 百度云生态、搜索增强与政企 |
+| **阶跃星辰** | Step 系列 | 部分开源 + API | 强多模态（视觉理解、语音、视频生成与推理） | 多模态交互、智能座舱/终端 |
+| **上海 AI Lab** | InternLM（书生）/ InternVL | 全面开源 | **OpenCompass + LMDeploy + XTuner** 科研/工程全工具链 | 科研基准、多模态开源（InternVL） |
+| **面壁智能** | MiniCPM / MiniCPM-V | 全面开源 | 极致端侧压缩、手机/PC 离线多模态标杆 | 端侧手机、车机、边缘盒子 |
+| **华为 / 讯飞** | 盘古（PanGu）/ 星火（Spark） | 政企交付为主 | 全栈昇腾国产算力训练、强信创行业合规 | 党政、能源、运营商、教育医疗 |
 
-- **百川智能（Baichuan）**：早期开源 Baichuan-7B/13B 影响大，后转向医疗方向。
-- **零一万物（01.AI）**：Yi 系列开源模型，后并入阿里体系合作。
-- **面壁智能（ModelBest）**：MiniCPM 系列，**端侧小模型**代表（见 [小语言模型与端侧（SLM）](/models/slm)）。
-- **讯飞**：星火（Spark），教育/办公场景深耕，全栈基于国产算力训练是其卖点（见 [国产算力与国产化适配](/inference/domestic-ai-stack)）。
-- **昆仑万维**：天工（Skywork），开源了高质量中文预训练语料 SkyPile。
-- **华为**：盘古（PanGu），全栈昇腾训练，主打政企与行业大模型。
+> **证据边界**：各厂商模型版本迭代极快（季度级更新），具体参数规模、许可协议条款与最新基准排名请在采购/上线前以官方发布仓库 `LICENSE` 与自有业务集实测为准。
 
-> 面试点：能按「开源生态 / ToB / ToC / 端侧 / 多模态」几个维度把厂商分类说清楚，比背参数量更加分。
+## 三、中文开源系谱与垂直行业标准配方
 
-## 二、开源系谱：为什么 Qwen 成了「中文 LLaMA」
+### 3.1 从“LLaMA 扩词表”到“原生中文底座”
 
-早期（2023）中文开源模型多基于 **LLaMA 底座 + 中文词表扩充 + 中文继续预训练**（如 Chinese-LLaMA-Alpaca、BELLE），痛点是 LLaMA 中文语料占比低、license 受限。
+- **2023 第一代（补丁期）**：基于 LLaMA-1/2（32K 英文词表，1 个汉字常切 2–3 个 UTF-8 字节 token）手工扩充 2 万中文词表 + 中文继续预训练（如 Chinese-LLaMA-Alpaca）。缺陷是扩词表需额外海量语料“热身”，且受 Llama 商用许可约束。
+- **2024–2026 第二代（原生期）**：Qwen（~152K）、DeepSeek（~129K）、GLM 等原生中英双语/多语言词表将中文压缩率提升至 **~1.4–1.8 汉字 / token**，同等文本直接省下 **30%–55%** 的输入输出 Token 与 KV Cache。
 
-转折点是 **Qwen 与 GLM、Baichuan、Yi、InternLM 等原生中文开源模型**出现，其中 Qwen 凭借三点成为事实上的中文开源底座：
+### 3.2 垂直领域（医疗 / 法律 / 金融）知识分工与技术路线
 
-1. **尺寸全覆盖**：0.5B~110B+，端侧到集群都有对应版本。
-2. **变体齐全**：Base / Instruct / Coder / Math / VL / Audio / Embedding / Reranker。
-3. **持续迭代 + 宽松 license**：迭代节奏快，商用友好。
-
-如今国内垂直领域模型、企业自研模型大多选择 **Qwen 或 DeepSeek 蒸馏版**做底座；这与海外基于 LLaMA 的衍生生态形成镜像（架构对比见 [LLaMA 与 Qwen 架构演进](/models/llama-qwen)）。
-
-## 三、垂直领域模型盘点
-
-[Awesome-Chinese-LLM](https://github.com/HqWu-HITCS/Awesome-Chinese-LLM) 收录了上百个垂直模型，按行业可归纳为：
-
-| 领域 | 代表项目 | 共同做法 |
-| --- | --- | --- |
-| 医疗 | HuatuoGPT（华佗）、BenTsao（本草）、DoctorGLM、DISC-MedLLM、WiNGPT、MedicalGPT | 医学文献/问诊对话 SFT；心理方向有 MeChat、SoulChat、MindChat |
-| 法律 | LaWGPT、LexiLaw、Lawyer LLaMA、獬豸（LawGPT_zh）、DISC-LawLLM | 法条+判例+法考题微调，普遍配 RAG 查法条 |
-| 金融 | 轩辕（XuanYuan）、聚宝盆（Cornucopia）、DISC-FinLLM、FinGLM | 研报/公告/财经问答；对数值准确性要求极高，重 RAG 与工具调用 |
-| 教育 | 桃李（TaoLi）、子曰（网易有道）、MathGPT | 学科题库+解题步骤数据；数学方向重 CoT |
-| 其他 | 网络安全（SecGPT）、农业（后稷）、电商客服、政务 | 同一套方法论复制到各行业 |
-
-**垂直模型的标准技术路线（面试常考）**：
-
-```
-开源底座（Qwen/GLM/DeepSeek 蒸馏版）
-  → （可选）领域语料继续预训练：注入领域语感与术语
-  → 领域 SFT：指令数据教会任务范式（问诊/法律咨询格式）
-  → （可选）偏好对齐：安全与合规约束（医疗尤其重要）
-  → RAG 外挂：事实性知识（药品说明书/最新法条）不进权重
+```text
+                       业务领域知识切分
+              ┌───────────────┴───────────────┐
+              ▼                               ▼
+     稳定规律 / 语感 / 范式              高频变化 / 强溯源事实
+  (病历书写结构、法律三段论、          (最新司法解释、药品说明书、
+   财报勾稽口径、专有术语风格)          昨日公告、客户实时订单)
+              │                               │
+              ▼                               ▼
+   可选 CPT + 领域 SFT / DPO           RAG 混合检索 + 工具 API
+     (内化进模型权重)                  (零幻觉溯源、秒级更新)
 ```
 
-> 关键认知：**领域知识分两类**——「语感与推理套路」适合训练进权重；「时效性事实」必须走 RAG（原因见 [RAG vs 长上下文 vs 微调](/rag/rag-vs-long-context)）。
-
-## 四、中文数据集
-
-### 4.1 预训练语料
-
-| 数据集 | 规模/特点 |
-| --- | --- |
-| WuDao（悟道） | 早期最大规模中文语料之一 |
-| SkyPile-150B | 昆仑万维开源，150B token 高质量中文网页 |
-| WanJuan（万卷） | 上海 AI Lab，文本+图文+视频多模态 |
-| MNBVC | 社区驱动的超大中文语料计划，目标对标 ChatGPT 训练量 |
-| CCI | 中文互联网语料，BAAI 发布 |
-
-清洗去重方法论（MinHash、质量过滤）见 [数据工程与合成数据](/pretraining/data-engineering)。
-
-### 4.2 SFT 指令数据集
-
-| 数据集 | 特点 |
-| --- | --- |
-| BELLE 系列 | 最早的大规模中文指令集之一（self-instruct 蒸馏） |
-| COIG / COIG-CQIA | BAAI 出品；CQIA 主打「高质量人工筛选」 |
-| Firefly（流萤） | 覆盖 23 类中文 NLP 任务的百万级指令 |
-| Alpaca-zh / ShareGPT-zh | 英文经典集的中文翻译/收集版 |
-| Magpie-zh | 用对齐模型自生成指令的新范式 |
-
-### 4.3 偏好数据集
-
-- **HH-RLHF-cn**、**CValues**（阿里，中文价值观对齐）、**UltraFeedback-zh** 等，服务 RLHF/DPO 训练（见 [RLHF / DPO 对齐](/finetuning/rlhf)）。
-
-## 五、中文评测基准 ★
-
-面试必会区分「考什么」：
-
-| 基准 | 考察内容 | 形式 |
+| 行业 | 代表痛点 | 落地关键防线 |
 | --- | --- | --- |
-| **C-Eval** | 中文学科知识（52 学科，初中到职业考试） | 选择题 |
-| **CMMLU** | 中文综合知识（对标 MMLU，67 主题） | 选择题 |
-| **AGIEval** | 人类标准化考试（高考/司法/公务员） | 选择题+主观 |
-| **GAOKAO-Bench** | 高考真题 | 客观+主观 |
-| **SuperCLUE** | 综合能力榜单（含对战式 琅琊榜） | 多维评测 |
-| **HalluQA** | 中文幻觉评估 | 对抗性问题 |
-| **Safety-Prompts / CValues** | 中文安全与价值观 | 安全场景 |
-| **PromptCBLUE** | 中文医疗 NLP 任务 | 领域评测 |
+| **医疗** | 误诊/禁忌症遗漏、患者口语描述模糊 | 严禁直接替代执业诊断；强免责声明 + 权威指南 RAG + 拒答边界对齐 |
+| **法律** | 编造不存在的法条号/判例（“引用幻觉”） | 法条精确 ID 检索 + 逐字 `quote` 子串校验 + 失效法规时间过滤 |
+| **金融** | 财报跨期数字算错、单位（万元/亿元）混淆 | 禁止纯靠 LLM 心算——**数值计算全部外包 Python/SQL 工具** + 双重勾稽 |
 
-**评测框架/平台**：
+## 四、中文数据集与评测基准速查
 
-- **OpenCompass（司南）**：上海 AI Lab 开源，国内最常用的一站式评测框架，支持数百数据集。
-- **FlagEval（天秤）**：BAAI 的评测平台。
-- **LMSYS Chatbot Arena**：国际对战榜，国产模型排名常被引用。
+### 4.1 经典开源中文数据集分类
 
-已知问题与国际基准通用：**数据污染**（试题泄漏进训练集）、**选择题≠真实能力**、**刷榜**。所以大厂内部都自建评测集（评测方法论见 [评测基准深入](/evaluation/benchmarks)）。
-
-## 六、训练/推理工具链的国产开源力量
-
-| 类别 | 项目 | 说明 |
+| 阶段 | 代表数据集 | 核心定位与使用注意 |
 | --- | --- | --- |
-| 微调框架 | **LLaMA-Factory** | 国人主导、全球最流行的微调框架之一（见 [微调训练工具链实战](/finetuning/training-frameworks)） |
-| 微调框架 | XTuner / Swift（魔搭） | InternLM 系 / 阿里系微调工具 |
-| 推理部署 | **vLLM**（有大量国内贡献者）、LMDeploy、SGLang | 见 [推理框架对比](/inference/serving-frameworks) |
-| 评测 | OpenCompass | 见上节 |
-| 模型社区 | **ModelScope（魔搭）**、始智 AI（wisemodel） | 国内的 HuggingFace 替代，下载不受网络限制 |
-| 全栈教程 | llm-action、self-llm（Datawhale）、llm-universe | 中文实战教程仓库（见 [学习资源汇总](/interview/resources)） |
+| **预训练语料** | `FineWeb-Edu`（多语言扩展）、`SkyPile-150B`、`WanJuan`、`CCI`、`IndustryCorpus` | 必须叠加 MinHash 去重、教育质量打分与 PPL 过滤（勿直接裸喂） |
+| **SFT 指令集** | `COIG / COIG-CQIA`（人工精筛）、`BELLE`、`Firefly`、`Magpie-zh` | 早期 2023 翻译集（Alpaca-zh）存在严重“翻译腔”，仅作补充 |
+| **偏好与安全** | `CValues`、`HH-RLHF-cn`、`UltraFeedback-zh`、`Safety-Prompts` | 中文合规需结合国内法规红线自建对抗测试集与正常误拒集 |
 
-## 高频追问
+### 4.2 中文评测基准与工具链
 
-1. **国产大模型第一梯队有哪些，各自定位？** DeepSeek（性价比+推理开源）、Qwen（开源生态）、GLM（ToB）、Kimi（长上下文/ToC）、豆包（C 端体量+价格战）；再按开源/闭源、ToB/ToC 分类展开。
-2. **为什么国内做垂直模型都用 Qwen 底座？** 尺寸全、变体全、license 宽松、中文能力原生强、迭代快——类似海外 LLaMA 的生态位。
-3. **垂直领域模型怎么做？知识放权重还是放 RAG？** 底座+（继续预训练）+SFT+对齐+RAG；语感套路进权重，时效事实走 RAG。
-4. **C-Eval 和 CMMLU 什么区别？** 都是中文知识选择题：C-Eval 按 52 个学科考试组织（偏教育考试），CMMLU 对标 MMLU 的 67 主题（偏综合知识）；面试能说出「都存在数据污染风险，不能只看榜」更佳。
-5. **中文 SFT 数据集有哪些？质量怎么保证？** BELLE/COIG/Firefly 等；质量手段：人工筛选（CQIA）、去重去污染、reward model 打分过滤（见 [数据工程与合成数据](/pretraining/data-engineering)）。
-6. **OpenCompass 是什么？** 上海 AI Lab 开源的一站式评测框架，国内模型发布时的事实标准评测工具，支持自定义数据集与主观评测。
-7. **国内模型和 GPT/Claude 的差距还大吗？** 分维度答：中文任务与性价比上第一梯队已可用甚至占优（DeepSeek 出圈）；最前沿推理/多模态/长程 Agent 能力仍有代差，但差距在缩小；工程落地能力（私有化、合规）是国产优势。
+| 基准 / 工具 | 考察内容 / 定位 | 题型 / 特点 | 局限性提醒 |
+| --- | --- | --- | --- |
+| **C-Eval** | 52 学科中文考试知识（中学到注册会计师） | 四选一选择题 | 2023 老榜，**已高度饱和且存在污染风险** |
+| **CMMLU** | 67 主题中文综合知识（含本土文化/法规） | 选择题 | 同上，仅作“是否训傻”的下限回归探针 |
+| **AGIEval / GAOKAO-Bench** | 高考、法考、公务员等人类标准化考试 | 选择 + 主观 | 偏应试知识，难测真实 Agent 工具调用 |
+| **SuperCLUE** | 中文综合与行业分级评测榜（含 Hard/Agent 子榜） | 多维 + 对战 | 第三方商业/社区榜，需结合私有集交叉验证 |
+| **HalluQA / Chinese-SimpleQA** | 中文事实性幻觉与知识边界 | 短答 / 对抗 | 擅长测参数记忆幻觉，不替代 RAG 忠实度 |
+| **OpenCompass（司南）** | 上海 AI Lab 开源一站式评测框架 | 支持 100+ 基准 | 国内最主流科研与发布评测底座 |
+| **EvalScope（魔搭）** | ModelScope 开源模型评测 + **压测**框架 | 集成 RAG/Agent/Perf | 轻量易接入 vLLM / OpenAI 兼容 API |
+
+### 中文 Token 压缩率与 API 费用对比小脚本
+
+```python
+def compare_chinese_api_cost(
+    chars_per_req: int,
+    reqs_per_day: int,
+    chars_per_tok: float,
+    price_per_1m_tok_rmb: float,
+) -> dict[str, float]:
+    """量化 Tokenizer 中文压缩率对月度账单的真实影响（同等单价下压缩率越高越省）。"""
+    toks_per_req = chars_per_req / chars_per_tok
+    monthly_m_toks = (toks_per_req * reqs_per_day * 30) / 1e6
+    return {
+        "toks_per_req": round(toks_per_req, 1),
+        "monthly_m_toks": round(monthly_m_toks, 2),
+        "monthly_cost_rmb": round(monthly_m_toks * price_per_1m_tok_rmb, 1),
+    }
+
+# 同样每天 50 万次、每次 1,200 汉字输入、标价均为 2.0 元 / 1M tokens
+print("旧英文词表 (0.55 字/tok):", compare_chinese_api_cost(1200, 500_000, 0.55, 2.0))
+print("原生中文词表 (1.65 字/tok):", compare_chinese_api_cost(1200, 500_000, 1.65, 2.0))
+```
+
+> 同样的“标价 `2 元 / 1M tokens`”，`1.65 字/token` 的原生中文词表比 `0.55 字/token` 的旧词表**单月账单直接低 3 倍**（`21,818` vs `65,455` 元）且等效上下文窗口宽 3 倍。因此**比价必须换算成 `元 / 百万汉字`**（而非裸 `元 / 百万 tokens`）。
+
+## 五、国产开源工程工具链与合规注意
+
+- **微调与 RL**：`LLaMA-Factory`、`ms-swift`、`XTuner`、`verl`（字节开源 RL 框架）。
+- **推理与部署**：`vLLM`、`SGLang`、`LMDeploy`、`MindIE`（昇腾）。
+- **模型分发托管**：`ModelScope（魔搭）`、Hugging Face 国内镜像，解决内网与下载带宽问题。
+- **国内上线合规**：面向中国境内公众提供生成式 AI 服务需关注**算法备案与大模型上线备案**、内容安全审核（前置+流式后置敏感词/分类器拦截）、数据分类分级与出境合规要求（详见 [AI 安全合规与治理](/advanced/governance)）。
+
+## 六、延伸阅读
+
+- [LLaMA 与 Qwen 架构演进](/models/llama-qwen)：Qwen 152K 词表与 Qwen3 架构详解
+- [DeepSeek 专题](/models/deepseek)：DeepSeek-V3 / R1 技术全景
+- [2025-2026 前沿模型盘点](/models/frontier-models-2025)：国内外旗舰能力横评
+- [国产算力与国产化适配](/inference/domestic-ai-stack)：昇腾 / 海光私有化部署指南
+- [小语言模型与端侧部署（SLM）](/models/slm)：MiniCPM / Qwen 小尺寸端侧实战
+
+## 七、高频面试追问
+
+**Q1：两家国产 API 标价都是“输入 1 元 / 1M tokens”，是不是一样便宜？**
+不一定。必须用**真实业务中文样本实测 Tokenizer 压缩率**，折算为 **`元 / 百万有效汉字`**；同时还要叠加**前缀缓存折扣（Prompt Caching 命中率与单价）、思考模型的隐式 `reasoning_tokens` 倍数（按输出高价计费）以及重试率**，综合算 **每成功解决 1 个业务请求的成本（Cost per Successful Task）**。
+
+**Q2：既然 Qwen3 / DeepSeek-R1 已经很强了，国内早期基于 LLaMA 扩词表的经验还有价值吗？**
+在中文场景下已不再需要从 LLaMA 扩词表，但**扩词表（Vocabulary Extension）+ Embedding 均值初始化 + 分阶段 CPT** 的方法论在**小语种（东南亚/中东/少数民族语言）、专有工业符号（生物序列/化学 SMILES/特定二进制协议）以及新增特殊 Agent 控制 Token** 上依然直接适用。
+
+**Q3：为什么现在面试提到 C-Eval / CMMLU 90 分，面试官往往不买账？**
+两原因：1）它们是 **2023 年发布的静态四选一选择题**，极易在多轮互联网爬取中被数据污染，顶尖模型已扎堆 85–92 分失去区分度；2）**选择题考的是参数化应试记忆，测不出 JSON 遵循率、RAG 抗干扰忠实度、多轮工具调用与安全拒答边界**。正确做法是将其仅作微调防遗忘的底线探针，决策一律靠脱敏私有业务集。
+
+**Q4：给你一个国内金融/政务私有化项目，如何快速定出模型选型方案？**
+先卡硬约束（**是否要求国产算力/信创、可用显存总预算、数据是否可出网、开源协议商用合规**），再按任务分级：高并发路由/分类/抽取选 **Qwen3 4B/8B/30B-A3B**；主力问答/RAG/代码选 **Qwen 32B / GLM 开源中杯**（FP8 或 W8A8）；极复杂分析推理选 **DeepSeek-R1 / Qwen3-235B-A22B**（或合规 VPC 专有云 API）；最后在 **200 条内部真实工单集** 上测 `质量 + P95 延迟 + 单请求 TCO` 拍板。
+
+**Q5：在中文法律/医疗场景下，为什么“纯靠微调把法条/药品说明书背进权重”是反模式？**
+1）**幻觉不可消除**：参数记忆是有损压缩，模型极易把第 128 条和第 138 条串台；2）**更新滞后成本高**：法规修订或新药上市都要重跑训练与全套回归；3）**无法溯源审计**：高风险行业必须向医生/律师展示原文出处与生效日期。正确姿势是 **RAG 负责精确可溯源事实，微调只负责专业问诊/法律推理范式与输出格式**。

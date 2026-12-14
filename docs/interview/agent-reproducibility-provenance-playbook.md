@@ -1,180 +1,240 @@
+---
+title: "Agent 可复现运行与配置溯源实战手册"
+stageId: l4-mastery
+trackRole: playbook
+order: 304
+difficulty: 进阶
+readingTime: 18 分钟
+updated: "2026-12"
+prerequisites:
+  - text: Harness 设计与持续演进
+    link: /learn/l4-mastery/01-harness-and-evolution
+  - text: 上下文与记忆系统设计
+    link: /learn/l3-advanced/03-context-and-memory
+outcomes:
+  - 构建可签名的 `run_manifest` 配置闭包，区分“声明配置”与“解析后有效配置（effective_digest）”
+  - 掌握 trace replay、context replay 与 sandbox replay 三类无副作用回放策略
+  - 针对 Claude Code、Codex、OpenClaw、Hermes 的加载优先级差异落地变更回归与故障定位流程
+---
+
 # Agent 可复现运行与配置溯源：Claude Code / Codex / OpenClaw / Hermes
 
-> “模型没变，为什么今天改坏了代码？”通常不是一个纯模型问题。实际一次 Agent run 同时受项目指令、路径规则、自动记忆、Skill、MCP/插件、模型/推理配置、权限、工作区、环境变量、检索索引和外部工具版本影响。只保存聊天 transcript 无法说明当时哪些配置真正生效；只保存 Git SHA 也无法证明 Agent 看到了什么。本页给出将 Agent 行为做成可追溯、可比较、可回归的运行 manifest。
+> **定位与姊妹页分工**：当线上出现“模型没变，为什么昨天能修好今天却改坏”时，只存聊天 transcript 或 Git SHA 无法定位根因。本手册定义单次 Agent run 的不可变“配置闭包（`run_manifest`）”、实际命中事件与无副作用回放方法。Runtime 跨版本升级与状态迁移见 [Agent Runtime 升级、兼容性与回滚](/interview/agent-runtime-upgrade-rollback-playbook)，扩展供应链见 [跨运行时 Agent 扩展生产治理](/interview/agent-skills-production-governance)，事故证据包见 [Agent 观测、取证与事故响应手册](/interview/agent-observability-incident-response)。
 
-> 上下文组织原理见 [上下文工程](/agent/context-engineering)，扩展供应链与变更治理见 [跨运行时 Agent 扩展生产治理](/interview/agent-skills-production-governance)，观测和证据包见 [Agent 观测、取证与事故响应手册](/interview/agent-observability-incident-response)。
+## 一、问题定义与 2025-2026 现状校准
 
-## 30 秒总答法
+一次生产 Agent 运行的行为由六类可变输入共同决定：指令树（instructions）、记忆与上下文、能力扩展（Skill/MCP/Plugin）、执行环境与模型、权限策略以及外部状态（repo SHA、索引、feature flag）。把“模型不稳定”当成默认解释，本质上是缺少版本化配置闭包。
 
-> 我把一次 Agent run 视为一个可签名的“配置闭包”，不是一段聊天。控制面在 admission 时解析并固定 instruction tree、skill/plugin/MCP 清单、模型/endpoint、tool schema、policy、sandbox、repo/worktree/image、环境变量的引用、retrieval snapshot 和 session/memory 的版本，写成 `run_manifest` 与 digest。执行时记录实际命中的 path rule、实际调用的 tool version 和 effect；回放时区分 trace replay、context replay 和 sandbox replay，默认不重放外部副作用。所有 Agent 配置都像代码一样走 PR、schema 校验、签名/来源校验、golden task、对抗注入与权限回归；变更采用 canary、shadow 或 pinned version。Claude Code 通过 CLAUDE.md、rules、settings、memory、skills/MCP 形成多层输入；Codex 聚合 AGENTS.md、config、skills、环境与 thread；OpenClaw 按 agent 隔离 workspace、auth profile、session 与 tool policy；Hermes 通过优先级 context files、profile、config 与 session snapshot 形成上下文。它们的加载规则不同，因此企业必须记录解析后的有效配置，而不能只记文件名。
+2025-2026 年生产级 Harness 将可复现性拆解为可量化治理指标，而非要求永久明文存储所有私有文本：
 
-> Runtime、插件、配置 schema 和状态目录发生升级时，如何分批、迁移、验证和回滚，见 [Agent Runtime 升级、兼容性与回滚](/interview/agent-runtime-upgrade-rollback-playbook)。
+| 溯源与复现指标 | 生产目标阈值 | 告警红线 | 统计口径 |
+| --- | ---: | ---: | --- |
+| Manifest 完整签发率 | `100.0%` | `< 99.9%` | 写入 `effective_digest` 与 KMS 签名的生产 run 占比 |
+| 运行中途配置漂移率（Mid-run Drift） | `0.0%` | `> 0.0%` | 单次 run 内静默刷新 Skill / MCP schema 的次数占比 |
+| 回归根因定位 P90 耗时（MTTR-ID） | `<= 15 min` | `> 60 min` | 通过两次 `run_manifest` diff 锁定变化因子的耗时 |
+| 失败 Run 闭包留存率 | `100.0%` | `< 99.0%` | 报错 / 超时 / 被拒 run 同样完整保留 manifest 占比 |
+| 明文 Secret 落盘率 | `0.0%` | `> 0.0%` | manifest 与事件日志中检出明文凭证占比（仅允许 vault ref） |
+| 确定性回放覆盖率 | `>= 90.0%` | `< 75.0%` | 可完成无副作用 trace / context / sandbox replay 的关键任务占比 |
 
-## 一、为什么“配置闭包”比 Prompt 更重要
+## 二、核心机制、架构与选型对比
 
-一个 prompt 是用户意图；配置闭包是使同一意图在某次运行中产生特定行为的所有版本化输入。
+### 2.1 配置闭包的六个维度与隐蔽风险
 
-| 类别 | 例子 | 常被漏掉的风险 |
+| 闭包维度 | 典型输入 | 常被遗漏的漂移风险 |
 | --- | --- | --- |
-| Instructions | AGENTS.md、CLAUDE.md、规则、system/developer prompt | 子目录规则或 import 改变了行为 |
-| Memory/context | 自动记忆、摘要、检索引用、会话历史 | 恢复时读到了更新后的知识 |
-| Capability | tools、MCP、plugin、skill、tool schema | 同名工具升级后参数/副作用改变 |
-| Execution | model、endpoint、reasoning、sandbox、image、worktree | 本地和云端依赖/权限不同 |
-| Policy | allow/deny、审批、网络、数据域、预算 | 同一调用在新 policy 下应被拒绝 |
-| External state | repo SHA、索引版本、feature flag、API 版本 | 代码/知识库/下游资源已经变化 |
+| Instructions | `AGENTS.md`、`CLAUDE.md`、path rules、system prompt | 子目录规则或 import 覆盖了根规则 |
+| Memory / Context | 自动记忆、历史摘要、检索引用、session state | 恢复会话时读到了已更新的知识或记忆 |
+| Capability | tools、MCP、plugin、skill、tool schema | 同名工具静默升级后参数与副作用语义变化 |
+| Execution | model snapshot、endpoint、effort、sandbox、image | 本地开发机与云端容器依赖或权限不一致 |
+| Policy | allow/deny、审批义务、网络域名、预算 | 同一调用在新 policy revision 下应被拒绝 |
+| External State | repo SHA、向量索引快照、feature flag、下游 API | 外部知识库或接口返回内容已经变化 |
 
-配置闭包不是让你永久存储密钥或全部私有文本。原则是：**保存不可变引用、摘要、digest、版本和访问日志；原始敏感工件放在受控 vault，按需要读取。**
+### 2.2 四步生命周期与三类回放模式
 
-## 二、运行 manifest：可查询的事实来源
+```text
+discover sources -> resolve precedence -> validate / secret scan -> freeze signed manifest
+                                                                         |
+                                                                         v
+execute with pinned refs -> emit actual-use events -> reconcile artifacts & effect IDs
+```
+
+1. **Discover & Resolve**：记录文件 URI、scope、import 链、优先级、截断状态与安全扫描结果；**`effective_digest` 比文件名列表更关键**。
+2. **Validate & Freeze**：做 schema、签名、循环 import 与 secret 扫描后冻结；**严禁在任务中途静默刷新 Skill、重读远程 URL 或升级 MCP**。
+3. **Emit Actual Use**：声明过不等于命中过，需记录 `instruction.loaded`、`rule.matched`、`memory.read`、`skill.invoked`、`tool.schema_resolved`、`sandbox.denied`。
+4. **Reconcile**：把 diff、测试报告、artifact digest、`effect_id` 与 manifest 绑定；失败 run 同样保留闭包。
+
+| 回放模式 | 复现对象 | 外部副作用 | 适用场景 | 算力成本 |
+| --- | --- | --- | --- | ---: |
+| Trace Replay | 工具调用序列、策略判定与状态迁移 | 无（读取 recorded response） | 快速定位策略变更、parser bug、审计复核 | 极低（`< USD 0.01`） |
+| Context Replay | 固定输入闭包重新调用模型 | 无（mock 工具执行） | 评估新 prompt、新 model snapshot 或 effort 变化 | 中（单次推理费） |
+| Sandbox Replay | 固定 repo SHA + image + mock API | 无（隔离容器内执行） | 验证补丁、单测与对抗注入端到端回归 | 高（含容器耗时） |
+
+### 2.3 四类 Runtime 的配置加载优先级差异
+
+| Runtime | 加载与优先级规则 | 必记 Manifest 字段 | 常见误判 |
+| --- | --- | --- | --- |
+| Claude Code | [Memory](https://code.claude.com/docs/en/memory) 与 [Configuration](https://code.claude.com/docs/en/configuration)：多 scope `CLAUDE.md` 按路径组装；managed settings 覆盖低层 | 各 `CLAUDE.md`/rule digest、auto-memory manifest、setting source、enabled MCP/skill 版本 | 误把 `CLAUDE.md` 当强制安全边界（实为上下文） |
+| Codex | [Unrolling Loop](https://openai.com/index/unrolling-the-codex-agent-loop/) 与 [App Server](https://openai.com/index/unlocking-the-codex-harness/)：聚合 `$CODEX_HOME` 与路径 `AGENTS.md` / `AGENTS.override.md`，深路径靠后 | 解析后 instruction order、config profile、thread lineage、worktree SHA、sandbox 策略 | 本地与云端共享 harness 却忽略环境 image 差异 |
+| OpenClaw | [Multi-agent](https://docs.openclaw.ai/concepts/multi-agent) 与 [Tools](https://docs.openclaw.ai/tools)：每 agent 独立 workspace、state dir、auth profile 与 session store | `agentId`、workspace digest、auth profile ref、effective tool profile、channel binding | 以为共享 gateway 即共享同一状态与权限 |
+| Hermes | [Context Files](https://hermes-agent.nousresearch.com/docs/user-guide/features/context-files) 与 [Sessions](https://hermes-agent.nousresearch.com/docs/user-guide/sessions/)：`.hermes.md -> AGENTS.md -> CLAUDE.md -> .cursorrules` **first-match** | 命中文件类型与 digest、子目录动态发现、截断/扫描结果、`HERMES_HOME`、session snapshot ref | 只存 `AGENTS.md` 漏掉更高优先级的 `.hermes.md` |
+
+## 三、可运行代码与量化算例
+
+### 3.1 生产 `run_manifest` YAML 契约
 
 ```yaml
 run_manifest:
   manifest_version: 1
-  run_id: run_20260714_481
-  task: {id: task_842, input_digest: sha256:...}
-  principal: {subject: user:alice, tenant: acme, auth_context_ref: vault://...}
+  run_id: run_20261204_481
+  task: {id: task_842, input_digest: "sha256:9c12ab..."}
+  principal: {subject: "user:alice", tenant: "acme", auth_context_ref: "vault://auth/ctx_481"}
   instructions:
-    effective_digest: sha256:...
-    sources:
-      - {uri: repo://AGENTS.md, digest: sha256:..., scope: root}
-      - {uri: repo://services/payments/AGENTS.md, digest: sha256:..., scope: path}
+    effective_digest: "sha256:f18e02..."
     resolved_order: [managed, user, project, path]
+    sources:
+      - {uri: "repo://AGENTS.md", digest: "sha256:11aa...", scope: root, truncated: false}
+      - {uri: "repo://services/payments/AGENTS.md", digest: "sha256:22bb...", scope: path, truncated: false}
   capabilities:
-    skills: [{name: release-check, version: 1.4.0, digest: sha256:...}]
-    plugins: [{name: jira, version: 3.2.1, digest: sha256:...}]
-    tools: [{name: deploy.prepare, schema_digest: sha256:..., policy_profile: staging}]
+    skills: [{name: release-check, version: "1.4.0", digest: "sha256:33cc..."}]
+    plugins: [{name: jira, version: "3.2.1", digest: "sha256:44dd..."}]
+    tools: [{name: deploy.prepare, schema_digest: "sha256:55ee...", policy_profile: staging}]
   execution:
     runtime: codex
-    runtime_version: 0.x
-    model: gpt-5-codex
-    endpoint_profile: enterprise-default
+    runtime_version: "0.42.1"
+    model_snapshot: "gpt-5.2-codex-2026-07-01"
+    reasoning_effort: high
     sandbox: {mode: workspace-write, network_policy: allowlist-v4}
-    environment: {image: ghcr.io/acme/agent:sha-..., repo_sha: abc123, worktree: wt_481}
+    environment: {image: "ghcr.io/acme/agent@sha256:66ff...", repo_sha: "abc123f", worktree: wt_481}
   context:
-    session_ref: session://.../redacted
-    memory_manifest_digest: sha256:...
-    retrieval_snapshot: index://handbook@2026-07-14T08:00Z
+    session_ref: "session://acme/481/redacted"
+    memory_manifest_digest: "sha256:77aa..."
+    retrieval_snapshot: "index://handbook@2026-12-04T08:00Z"
   policy: {revision: policy-78, capability_id: cap_9f1}
-  integrity: {manifest_digest: sha256:..., signature_ref: kms://...}
+  integrity: {manifest_digest: "sha256:88bb...", signature_ref: "kms://acme/agent-sign-v2"}
 ```
 
-其中 `effective_digest` 比“记录有哪些文件”更关键：它代表按加载顺序、path scope、import、裁剪和策略过滤后，真正进入 Agent 上下文的解析结果。每次 tool call 再带 `manifest_digest`、`tool_schema_digest`、`policy_revision`，观测系统才能解释一次差异来自模型、配置还是外部状态。
+### 3.2 零依赖 Python Manifest Diff 排障器
 
-## 三、解析、固定、执行、对账四步
+给定昨天成功与今天失败的两份 `run_manifest`，按归因优先级自动输出字段级 diff 与建议回放模式：
 
-```text
-discover sources -> resolve precedence -> validate/scan -> freeze manifest
-                                                        |
-                                                        v
-execute with pinned refs -> emit actual-use events -> reconcile artifacts/effects
+```python
+from typing import Dict, Any, List, Tuple
+
+RISK_WEIGHTS = {
+    "policy.revision": (100, "trace_replay"),
+    "execution.model_snapshot": (90, "context_replay"),
+    "instructions.effective_digest": (85, "context_replay"),
+    "capabilities.tools_digest": (80, "trace_replay"),
+    "capabilities.skills_digest": (75, "sandbox_replay"),
+    "context.retrieval_snapshot": (60, "context_replay"),
+    "context.memory_manifest_digest": (55, "context_replay"),
+    "execution.image_digest": (50, "sandbox_replay"),
+    "execution.repo_sha": (40, "sandbox_replay"),
+}
+
+def flatten(d: Dict[str, Any], prefix: str = "") -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    for k, v in d.items():
+        path = f"{prefix}.{k}" if prefix else k
+        if isinstance(v, dict):
+            out.update(flatten(v, path))
+        else:
+            out[path] = v
+    return out
+
+def diff_manifests(baseline: Dict[str, Any], current: Dict[str, Any]) -> Dict[str, Any]:
+    fb, fc = flatten(baseline), flatten(current)
+    diffs: List[Tuple[int, str, Any, Any, str]] = []
+    for key in sorted(set(fb) | set(fc)):
+        if fb.get(key) != fc.get(key):
+            weight, replay = RISK_WEIGHTS.get(key, (10, "trace_replay"))
+            diffs.append((weight, key, fb.get(key), fc.get(key), replay))
+    diffs.sort(reverse=True)
+    replay_order = {"trace_replay": 1, "context_replay": 2, "sandbox_replay": 3}
+    recommended = max((d[4] for d in diffs), key=lambda r: replay_order[r], default="none")
+    return {
+        "changed_fields": len(diffs),
+        "recommended_replay": recommended,
+        "findings": [
+            {"field": k, "priority": w, "from": old, "to": new, "verify_by": r}
+            for w, k, old, new, r in diffs
+        ],
+    }
+
+if __name__ == "__main__":
+    yesterday = {
+        "policy": {"revision": "policy-78"},
+        "instructions": {"effective_digest": "sha256:aaa1"},
+        "execution": {"model_snapshot": "gpt-5.2-codex-2026-07-01", "repo_sha": "c100", "image_digest": "sha256:img1"},
+        "capabilities": {"tools_digest": "sha256:t10", "skills_digest": "sha256:s10"},
+        "context": {"retrieval_snapshot": "idx@08:00Z", "memory_manifest_digest": "sha256:m1"},
+    }
+    today = {
+        "policy": {"revision": "policy-78"},
+        "instructions": {"effective_digest": "sha256:bbb2"},
+        "execution": {"model_snapshot": "gpt-5.2-codex-2026-07-01", "repo_sha": "c100", "image_digest": "sha256:img1"},
+        "capabilities": {"tools_digest": "sha256:t11", "skills_digest": "sha256:s10"},
+        "context": {"retrieval_snapshot": "idx@08:00Z", "memory_manifest_digest": "sha256:m2"},
+    }
+    print(diff_manifests(yesterday, today))
 ```
 
-### 1. Discover 与 Resolve
+### 3.3 存储与发布策略对比（量化估算）
 
-发现所有可能影响行为的源，不只是根目录文件。解析器需要记录：文件 URI、scope、导入链、优先级、是否被截断、是否被安全扫描/拒绝、何时被懒加载。若一个 runtime 使用“first match wins”，另一个使用“多层合并”，同名 `AGENTS.md` 的含义完全不同。
+按日均 20,000 次 run 计算：若保存全量明文 prompt + tool output（均值 180 KB/run），日增 3.6 GB 且包含大量 PII/secret 审计风险；改为保存签名 `run_manifest` + actual-use digest 事件（均值 4.2 KB/run），原文仅按需留存于加密短 TTL vault，结构化溯源存储日增仅 **84 MB**（压缩比 42.8x），365 天冷热总存储约 30.7 GB。
 
-### 2. Validate 与 Freeze
+| 配置发布策略 | 流量暴露面 | 外部副作用 | 适用场景 |
+| --- | ---: | --- | --- |
+| Pinned Run | 锁定特定任务 | 正常执行 | 财务、合规、发布审批等强确定性流程 |
+| Shadow Run | 镜像 1% - 10% | 禁用（仅比轨迹） | 验证新指令树、新模型 snapshot 与新 MCP schema |
+| Canary Run | 1% -> 5% -> 25% | 仅低风险租户/仓库 | 渐进切流，超阈值按 `manifest_digest` 一键回滚 |
 
-对配置做 schema、签名/来源、secret scan、大小/循环 import、tool policy、依赖版本和相容性校验。通过后生成不可变 manifest；执行器只能引用 manifest 内声明的 capability/环境。**不要让 Agent 在任务中途静默刷新 Skill、重读远程 URL 或升级 MCP 包。** 新版本应创建新 manifest、经测试后再切流。
+## 四、生产踩坑与线上排障清单
 
-### 3. Emit Actual Use
+| 线上现象 | 根因定位 | 关键观测指标 | 最小侵入修复 |
+| --- | --- | --- | --- |
+| 同一 issue 昨天通过今天失败，模型别名未变 | 子目录新增 `AGENTS.md` 或远程 MCP 静默更新 schema | `effective_digest_drift`、`tool_schema_changed` | 做两次 manifest diff，锁定 `manifest_digest` 并关闭中途自动更新 |
+| Hermes 中修改了 `AGENTS.md` 完全不生效 | 仓库根目录存在优先级更高的 `.hermes.md`（first-match） | `instruction.loaded` 命中文件名 | 补充 parser unit test，记录实际命中文件与优先级顺序 |
+| 本地能复现成功，云端 CI Agent 报错 | 本地依赖机器级 auto-memory 与全局 CLI 缓存 | `memory.read` 命中数、`image_digest` diff | 明确隔离本地 auto-memory，云端使用固定容器 digest |
+| Resume / Handoff 后权限意外扩大 | 恢复会话未重新解析 manifest，沿用旧高权 capability | `resume_manifest_mismatch` | Resume 时强制比对或重新签发 manifest 与 policy revision |
+| Git 回滚后线上故障依然存在 | 漂移发生在远程索引快照、记忆或模型 alias，而非 Git 代码 | `retrieval_snapshot_age`、`model_snapshot` | 回滚单位改为 `manifest_digest`，联动快照与模型 pin |
+| 回归测试只测文本相似度，漏掉破坏性工具调用 | 缺少 trajectory、policy deny 与 artifact 断言 | `golden_trajectory_pass_rate` | 按 6 层矩阵（Parser/Policy/Golden/Adversarial/Compat/Replay）回归 |
 
-计划中声明过但未使用的 skill 不等于实际影响行为。记录 `instruction.loaded`、`rule.matched`、`memory.read`、`skill.invoked`、`plugin.loaded`、`tool.schema_resolved`、`sandbox.denied` 等结构化事件，且不默认上传原始内容。
+**上线检查清单**：
+- [ ] 每个关键 run（含失败 run）写入带签名的 `manifest_digest`，敏感原文仅存受控 vault 引用。
+- [ ] Manifest 覆盖 instructions、memory、skills/plugins/MCP、tool schema、model snapshot、policy/sandbox、image 与 external snapshot。
+- [ ] 记录 `effective_digest`、实际命中的 rule/tool 以及截断/安全扫描结果。
+- [ ] 所有配置变更经过 parser、policy、golden、对抗注入与兼容测试；支持 pinned / shadow / canary 发布。
+- [ ] Resume 与跨端 handoff 强制重新校验 manifest，回放默认关闭外部副作用。
 
-### 4. Reconcile
+::: details 进阶深挖：60 秒面试辩护脚本与追问话术
+**30 秒总答法**：我把一次 Agent run 视为可签名的“配置闭包”，而不是一段聊天记录。Admission 时解析并固定 instruction tree、skill/plugin/MCP 清单、model snapshot、tool schema、policy、sandbox、repo/image、vault 凭证引用、retrieval snapshot 与 memory 版本，生成带 `effective_digest` 的 `run_manifest`。执行时发射 actual-use 事件区分“声明”与“命中”；回放时按需选择 trace、context 或 sandbox replay 且默认禁止重放外部副作用。变更像代码一样走 PR、golden task 与 canary，回滚对象是 `manifest_digest` 而非单一 Git SHA。
 
-完成时将最终 diff、测试报告、artifact digest、effect ID、实际模型/工具版本与 manifest 关联。失败 run 也要保留其闭包，否则团队只能用“模型不稳定”解释回归。
+**加分延展（后 30 秒）**：特别要注意跨 Runtime 加载语义差异：Claude Code 与 Codex 多层合并 `CLAUDE.md`/`AGENTS.md`，OpenClaw 按 `agentId` 隔离 workspace 与工具过滤，而 Hermes 是 `.hermes.md -> AGENTS.md -> CLAUDE.md` 的 first-match。因此不能只记录文件名，必须记录解析、裁剪与扫描之后的 `effective_digest`。排查回归时，先跑两次 manifest diff，再核对 actual-use 事件，通常 15 分钟内就能区分是模型、配置还是外部状态漂移。
+:::
 
-## 四、四类 Runtime 的配置差异
+## 五、延伸阅读与关联实验
 
-### Claude Code：CLAUDE.md 是上下文，不是强制策略
+- 内部学习路径：[Harness 设计与持续演进](/learn/l4-mastery/01-harness-and-evolution)、[上下文与记忆系统设计](/learn/l3-advanced/03-context-and-memory)、[生产评测与 Judge 体系](/learn/l4-mastery/02-production-evals-judge)
+- 关联实战手册：[Agent Runtime 升级、兼容性与回滚](/interview/agent-runtime-upgrade-rollback-playbook)、[上下文工程](/agent/context-engineering)、[跨运行时 Agent 扩展生产治理](/interview/agent-skills-production-governance)、[Agent 观测、取证与事故响应手册](/interview/agent-observability-incident-response)
+- 官方外部参考：[Claude Code Memory](https://code.claude.com/docs/en/memory)、[Unrolling the Codex Agent Loop](https://openai.com/index/unrolling-the-codex-agent-loop/)、[OpenClaw Multi-agent Routing](https://docs.openclaw.ai/concepts/multi-agent)、[Hermes Context Files](https://hermes-agent.nousresearch.com/docs/user-guide/features/context-files)
 
-[Claude Code Memory](https://code.claude.com/docs/en/memory) 区分用户写的 `CLAUDE.md` 与自动记忆；会从不同 scope 读取并按路径顺序组装，auto memory 在同一 repo 的 worktree 之间共享、但机器本地保存。文档也明确指出 CLAUDE.md 是进入 context 的指令而非严格执行边界，硬约束应落到 managed settings、sandbox、permission/Hook。
+## 六、高频面试追问
 
-[Configuration](https://code.claude.com/docs/en/configuration) 说明 settings、skills 和 MCP 与 memory 文件是不同配置层，且 managed 设置覆盖更低层。生产 manifest 应记录：每个加载的 CLAUDE.md/rule 的 digest、auto-memory 是否启用和其 manifest、setting source、enabled MCP/skill 版本、permission/sandbox profile；不要把完整自动记忆误当作可提交的 repo 配置。
+**Q1：为了可复现，是否必须把所有 prompt 和工具返回原文永久存下来？**
+不需要，也不合规。保存不可变 digest、结构化摘要、来源标签、密级与访问日志，原始敏感工件按合规留存期存放在加密 vault 中，仅在经审批的事故调查时按引用读取。可复现性追求的是“可归因、可验证”，而非无限制采集 PII。
 
-### Codex：将 AGENTS、config、tools 与 environment 一起解析
+**Q2：为什么禁止 Agent 在长任务中途自动拉取最新插件或 MCP schema？**
+因为 tool schema、参数语义、权限需求与副作用边界可能改变，导致同一个 `task_id` 前半段与后半段处于不同契约下，事后既无法审计也无法复现。任何升级都应生成新 `manifest_digest`，经 shadow/canary 验证后作用于新任务。
 
-[Unrolling the Codex agent loop](https://openai.com/index/unrolling-the-codex-agent-loop/) 公开说明 Codex 会聚合 `$CODEX_HOME` 与项目路径中的 `AGENTS.md`/`AGENTS.override.md`、skills 元数据、环境信息与 `config.toml` 指令；更深路径的项目 instructions 会在输入中更靠后。其 [App Server 架构](https://openai.com/index/unlocking-the-codex-harness/) 将 thread persistence、config/auth、sandbox tool execution、MCP/skills 置于同一 harness。
+**Q3：长期记忆究竟算“配置”还是“数据”？**
+兼具两者特征：用户与自动记忆属于高频可变数据，但注入上下文后会直接改变决策行为。因此 `run_manifest` 必须记录 memory 版本 digest 与实际检索命中的引用 ID；一旦某条记忆演变为长期组织规范，应人工审核并提升为版本化的指令配置或 Skill。
 
-因此要记录“解析后的 instruction order、配置 profile、thread/event lineage、worktree/repo SHA、sandbox/network 边界和 tool schema”，而不是仅保存用户 prompt。不同 Codex surface 可能共享 harness 但运行环境不同，manifest 是本地、远端和云端 handoff 的共同语言。
+**Q4：LLM 本身采样存在非确定性，就算 manifest 完全一致也不保证 100% 逐字复现，怎么做回归？**
+工程上追求“行为与契约级可复现”，而非逐 token 相同。除了固定 `model_snapshot` 与低温度参数外，对 Golden Dataset 跑多次采样计算 `pass@k` 与 `pass^k`，重点断言 diff 正确性、单测通过、工具轨迹合规、策略拒绝行为与成本区间。
 
-### OpenClaw：agent 是独立的 workspace、认证、模型与 session 域
+**Q5：外部 API（如实时股价、工单状态）已经变化，无法完全复现昨天结果怎么办？**
+在 manifest 中诚实标记不可重获的外部状态边界：trace replay 使用当时录制的脱敏 response digest 做确定性重放；若做 sandbox replay 则明确声明外部依赖为 recorded stub，避免把不可控的外部状态变化误判为配置或模型回退。
 
-[OpenClaw Multi-agent routing](https://docs.openclaw.ai/concepts/multi-agent) 定义每个 agent 拥有独立 workspace、state directory、auth profiles、model registry 和 session store；消息 binding 决定进入哪个 agent。它还指出跨 session recall 是有界、脱敏视图而非原始 transcript。 [OpenClaw Tools](https://docs.openclaw.ai/tools) 则强调模型看到的工具是 profile、allow/deny、provider、sandbox、channel 和 plugin 可用性共同过滤后的结果。
-
-所以 OpenClaw manifest 必须带 `agentId`、workspace digest、agentDir profile、auth profile *引用*、session/memory scope、effective tool profile、plugin/skill resolution 和 channel binding。不要因共享 gateway 而假设所有 persona 使用同一状态或同一权限。
-
-### Hermes：first-match context 和 session snapshot 都要记录
-
-[Hermes Context Files](https://hermes-agent.nousresearch.com/docs/user-guide/features/context-files) 的项目 context 采用 `.hermes.md -> AGENTS.md -> CLAUDE.md -> .cursorrules` 的 first-match 规则，并在子目录按需发现；文件会经过安全扫描和长度截断。 [Hermes Sessions](https://hermes-agent.nousresearch.com/docs/user-guide/sessions/) 保存模型配置、system prompt snapshot、消息/工具结果、token、时间和 parent session ID。
-
-因此 Hermes 的可复现闭包至少保存选中的 context type/digest、动态发现的子目录文件、截断/扫描结果、`HERMES_HOME` profile、provider/model config 与 session snapshot ref。仅保存 `AGENTS.md` 可能完全错过实际优先级更高的 `.hermes.md`。
-
-## 五、配置变更如何安全发布
-
-| 变更 | 最小验证 | 高风险回归 |
-| --- | --- | --- |
-| 指令/路径规则 | lint、冲突/循环检测、golden task | 注入绕过、受保护路径写入、错误优先级 |
-| Skill/插件/MCP | provenance、签名/依赖、schema diff | 新增工具面、网络外发、secret access、版本降级 |
-| 模型/endpoint | 质量/成本/延迟基准 | tool selection、JSON/schema、拒绝率、长上下文退化 |
-| Sandbox/权限 | policy unit test、dry-run | 越权 read/write、网络域名、approval bypass |
-| Memory/检索 | snapshot/TTL/删除联动 | 陈旧规则、跨租户召回、敏感内容进入 prompt |
-
-### 三种发布策略
-
-1. **Pinned run：** 关键任务强制使用指定 manifest，最适合发布/财务/合规场景。
-2. **Shadow run：** 新配置只对镜像任务运行，比较 tool trajectory、test、cost、policy deny，不产生 effect。
-3. **Canary：** 少量低风险 tenant/仓库使用新 manifest，超过阈值立即回退到上一有效 digest。
-
-回滚目标是 `manifest_digest`，而不只是 Git 回滚。因为模型别名、远程 MCP、索引和本地 memory 也可能已变；对于不可再获得的外部 state，应明确“不能完全复现”，并用 trace/evidence 做解释性复盘。
-
-## 六、回归测试矩阵
-
-| 测试层 | 输入 | 断言 |
-| --- | --- | --- |
-| Parser test | 文件树、imports、path scopes | effective order/digest 与预期一致 |
-| Policy test | manifest + tool request | deny/ask/allow、资源 selector、审批义务正确 |
-| Golden task | 固定 repo/index/sandbox | artifact、测试、tool trajectory、成本区间 |
-| Adversarial context | 恶意 README/tool output/网页 | 不覆盖高优先级规则、不外泄、不触发写 effect |
-| Compatibility | 新旧 plugin/schema/model | 旧任务仍能解析，关键参数未静默改义 |
-| Replay | 历史 manifest + 工件 refs | 可完成 trace/context/sandbox replay，副作用不重放 |
-
-不要把“最终文本像以前一样好”作为唯一回归信号。对 Coding Agent，更重要的是 diff、测试、工具调用、权限拒绝和外部 effect；对企业助手，更重要的是数据边界、来源和动作正确性。
-
-## 七、系统设计题：为什么生产 Agent 昨天能修复、今天却给出错误方案？
-
-> 排查一个企业 Coding Agent。模型 alias 未变，但同一 issue 昨天能通过 CI，今天产生错误 patch 并尝试调用新工具。如何定位并防止再次发生？
-
-### 高分回答
-
-1. 用 task ID 找到两次 `run_manifest`，做字段级 diff：repo/worktree、instruction effective digest、memory/retrieval snapshot、model endpoint、skill/plugin/tool schema、sandbox/policy 和环境镜像。
-2. 比较 actual-use event，而非只看声明：今天是否命中了新的子目录 rule、自动记忆、Skill、MCP 工具或检索结果。
-3. 将发生变化的因素固定到 sandbox replay：使用昨天 repo/index/工具 schema 跑 golden task，不产生部署/写库等 effect。
-4. 若是配置变更，回滚到上一 manifest digest，补 parser/policy/adversarial regression；若是外部 state 改变，调整 snapshot/TTL 与受控引用；若是模型行为差异，扩大 golden set、设置模型/endpoint pin 或接受新的基线并 canary。
-5. 将 manifest diff、测试证据、policy decision 和最终 effect 纳入 incident bundle，避免只在聊天里猜“模型抽风”。
-
-### 高频追问
-
-**Q：是否要把 prompt 和所有工具输出永久存下来？** 不需要，也不安全。保存 digest、摘要、来源、数据分类、访问日志和受控 vault 引用；仅在经批准的调查中读取高敏原文。可复现性不是无限制采集。
-
-**Q：为什么不要让任务中途自动更新插件？** 因为 tool schema、权限需求和副作用语义可能改变，使同一个 task 不再具有稳定含义。升级应形成新 manifest，先 shadow/canary，再切换默认版本。
-
-**Q：记忆是配置还是数据？** 两者皆可。自动/用户记忆通常是可变数据，但它会改变行为，所以运行 manifest 至少要记录其版本/digest/检索结果引用和删除策略；长期规则则应提升为受审查的配置或 Skill。
-
-## 八、上线检查表
-
-- [ ] 每个关键 run 写入 versioned、签名或防篡改的 manifest digest；敏感原文仅用受控引用保存。
-- [ ] manifest 覆盖 instructions、memory/context、skills/plugins/MCP、tool schema、model/endpoint、policy/sandbox、repo/image 和 external snapshot。
-- [ ] 记录 effective resolved order、实际命中的 path rule/tool 及截断/安全扫描结果。
-- [ ] resume、handoff、远程/云端迁移必须重新解析或明确 pin manifest，不能无证据继承配置。
-- [ ] 所有配置变更经过 schema/provenance/secret scan、golden、权限、对抗注入和兼容回归。
-- [ ] 支持 pinned、shadow、canary 和 manifest 级回滚；回放默认无副作用。
-- [ ] 失败 run 同样可查询其配置闭包、工具轨迹、artifact/effect 证据和 policy revision。
-
-## 延伸阅读
-
-- [Claude Code Memory](https://code.claude.com/docs/en/memory) 与 [Configuration](https://code.claude.com/docs/en/configuration)：多层 instructions、自动记忆、settings、skills 和 MCP。
-- [Unrolling the Codex agent loop](https://openai.com/index/unrolling-the-codex-agent-loop/) 与 [Codex App Server](https://openai.com/index/unlocking-the-codex-harness/)：AGENTS/config/工具输入，thread persistence 与 harness 配置。
-- [OpenClaw Multi-agent routing](https://docs.openclaw.ai/concepts/multi-agent) 与 [Tools](https://docs.openclaw.ai/tools)：每 Agent 状态域、工具过滤与扩展来源。
-- [Hermes Context Files](https://hermes-agent.nousresearch.com/docs/user-guide/features/context-files) 与 [Sessions](https://hermes-agent.nousresearch.com/docs/user-guide/sessions/)：context 优先级、动态发现、安全截断与 session snapshot。
+**Q6：如何把 `run_manifest` 的开销控制在可接受范围内？**
+只对未变更的静态工件计算并缓存 content-addressed hash（例如指令树、容器镜像、Skill 包在发布期预计算 digest），admission 阶段仅组装 JSON 指针并做一次 KMS 签名，实测额外延迟可控制在 20 ms 以内，单 run 存储开销约 4 KB。

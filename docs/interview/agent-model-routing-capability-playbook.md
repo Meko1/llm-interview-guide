@@ -1,23 +1,193 @@
+---
+title: "Agent 模型路由、降级与能力契约实战手册"
+stageId: l4-mastery
+trackRole: playbook
+order: 302
+difficulty: 进阶
+readingTime: 18 分钟
+updated: "2026-12"
+prerequisites:
+  - text: Workflow 与 Agent 边界决策
+    link: /learn/l3-advanced/02-workflows-vs-agents
+  - text: 可靠性、可观测与 FinOps 治理
+    link: /learn/l4-mastery/06-reliability-observability-finops
+outcomes:
+  - 将模型配置从松散字符串升级为包含工具、Schema、区域与数据策略的 Capability Contract
+  - 设计“先凭证轮换、再兼容降级、遇弱能力 fail-closed”的四层路由与状态机
+  - 构建主模型、辅助 slot 与子 Agent 的角色分工矩阵，并量化降级与路由成本收益
+---
+
 # Agent 模型路由、降级与能力契约：Claude Code / Codex / OpenClaw / Hermes
 
-> 企业模型网关解决“请求该发给哪个模型服务”；Agent Runtime 还要回答“当前 session、子 Agent、计划阶段、工具循环、压缩、视觉和审批各自用谁，主模型失败时能否切换，以及切换后还是否有资格执行动作”。只把备用 URL 写进配置，会把一个可用性问题变成质量、成本和安全事故。
+> **定位与姊妹页分工**：通用 MaaS 网关解决“HTTP 请求发给哪个推理节点”，本手册聚焦 Agent Runtime 内部的 session、子 Agent、规划、工具循环、压缩、视觉与审批各自选谁，以及主模型故障时能否切换、切换后是否仍有资格执行写动作。通用 MaaS 计费与供应商治理见 [MaaS 平台生产化高频问答](/interview/maas-production-qna)，发布评测门禁见 [LLM 评测与发布门禁实战](/interview/evaluation-release-gates)，后台并发与任务预算见 [Agent 自动化与后台编排生产设计](/interview/agent-automation-orchestration-playbook)。
 
-> 通用 MaaS 路由、计费和供应商治理见 [MaaS 平台生产化高频问答](/interview/maas-production-qna)，模型变更的评测门禁见 [LLM 评测与发布门禁实战](/interview/evaluation-release-gates)，Agent 任务预算/并发见 [Agent 自动化与后台编排生产设计](/interview/agent-automation-orchestration-playbook)。
+## 一、问题定义与 2025-2026 现状校准
 
-## 30 秒总答法
+只把备用 URL 写进网关配置，会把一个 provider 可用性抖动放大为质量、成本与安全事故。2025-2026 年的 Agent 运行时普遍采用“强模型规划 + 专用编码/视觉模型 + 低价小模型辅助”的混合拓扑，同一条模型别名在不同 provider 上的 `tool_calling`、`json_schema`、reasoning effort 与数据留存策略往往并不等价。
 
-> 我将模型选择从字符串配置升级为 capability contract。任务 admission 根据风险、数据域、交互时延、上下文长度、工具/视觉/结构化输出能力和预算，选定主模型、允许的 fallback 链与辅助任务模型；每一个候选都声明 provider、model snapshot、支持的输入、工具/JSON/思考/上下文能力、区域、价格和安全约束。运行时先做同 provider 的凭证/profile rotation，再按明确的 failover 信号切换兼容模型；显式用户 pin、生产写操作和不兼容 schema 的任务默认 strict，不可静默降级。切换时冻结并记录 `selection_source`、route reason、失败分类、能力差异、config/prompt/tool schema 版本；任何能力变弱都进入只读、重新规划或人工确认，而不是沿用旧模型已生成的高风险计划。
+因此“Fallback 成功”必须拆分为 **Provider HTTP 成功** 与 **业务 Contract 成功** 两个口径，并受以下生产 SLO 约束：
 
-## 一、模型路由的四个层次
+| 路由与降级指标 | 生产目标阈值 | 告警红线 | 统计口径 |
+| --- | ---: | ---: | --- |
+| 路由后 Schema 校验通过率 | `>= 99.2%` | `< 97.5%` | 发生 fallback 后满足严格 Output Contract 的请求占比 |
+| 非法静默降级次数（Strict Violation） | `0` | `> 0` | 用户 pin、高敏跨域或写操作被自动切换弱模型的次数 |
+| Prefix Cache 命中率（同 Session） | `>= 72%` | `< 50%` | 因保持同 provider/profile 粘性而复用的输入 token 占比 |
+| 凭证轮换恢复耗时 P95 | `<= 1.5 s` | `> 5.0 s` | 触发 429 后完成同 provider auth profile 切换并首包返回 |
+| 辅助任务分流节省率 | `>= 38%` | `< 20%` | 压缩 / 分类 / 摘要切小模型后相对全主模型的费用降幅 |
+| 安全拒绝跨模型绕过次数 | `0` | `> 0` | 因 safety refusal 触发弱模型重试的次数 |
 
-| 层次 | 决策对象 | 例子 | 错误做法 |
+## 二、核心机制、架构与选型对比
+
+### 2.1 模型路由的四个层次
+
+| 层次 | 决策对象 | 典型场景 | 常见错误做法 |
 | --- | --- | --- | --- |
-| 网关层 | provider/region/endpoint | 同模型跨区域、限流、合规 | 只看单价/延迟 |
-| Runtime 主循环 | 本次 session 或 run 主模型 | coding、research、operations | 每个 turn 随机切换 |
-| 子任务/辅助 | 压缩、视觉、审批、检索摘要 | 小模型做 title，大模型做计划 | 所有节点都用同一贵模型 |
-| 故障恢复 | profile rotation、fallback、strict fail | 429 先换同 provider key，再换模型 | 用户明确指定模型却静默换掉 |
+| 网关层 | provider / region / endpoint | 同模型跨可用区、限流、合规路由 | 只按单价或 TTFT 排序 |
+| Runtime 主循环 | 本次 session 或 run 主模型 | coding、research、operations | 每个 turn 随机切换破坏 Prefix Cache |
+| 子任务 / 辅助 slot | 压缩、视觉、审批、检索摘要 | 小模型做 title/摘要，大模型做计划 | 所有节点复用同一高价推理模型 |
+| 故障恢复层 | profile rotation、fallback、strict fail | 429 先换同 provider key，再换模型 | 用户显式指定模型却静默替换 |
 
-这四层要有一份共同的 `model_selection_record`，否则账单看到的是 provider，Agent trace 却不知道为什么某一步突然失去工具调用或输出 JSON 的能力。
+### 2.2 Capability Contract 维度与失效安全动作
+
+| 能力维度 | Agent 强依赖原因 | 降级缺失时的安全动作 |
+| --- | --- | --- |
+| `tool_calling` | 决定计划能否转为受约束 tool call | 禁止写工具，重新规划或转人工 |
+| `json_schema` | 下游 parser、审批单与状态机依赖 | 校验失败即阻断，禁用正则/自然语言猜测 |
+| `vision_pdf` | 浏览器截图、UI 操作与文档解析 | 降级纯文本时显式声明视觉信息损失 |
+| `context_window` | 仓库代码、工具结果与证据装填 | 触发分层检索或压缩，禁止静默截断 |
+| `reasoning_effort` | 复杂规划质量与成本/时延平衡 | 提高 effort 或走 verifier，不无限重试 |
+| `region_data_policy` | 合规、主权与零训练留存要求 | 严禁跨区域 fallback |
+| `safety_refusal` | 高风险动作拒绝与内容边界 | 转人工复核，禁止换弱模型绕过拒绝 |
+
+### 2.3 选择与 Fallback 状态机
+
+```text
+admission -> selected(primary, auth_profile) -> running
+  -> [429 / quota] -> rotate_profile (same tenant/provider, cooldown) -> running
+  -> [5xx / overload / timeout] -> fallback_candidate -> capability_recheck -> running
+  -> [strict / pinned / safety_refusal / schema_mismatch] -> fail_closed | human_review | read_only
+```
+
+关键边界矩阵：
+
+| 任务场景 | 允许自动 Fallback | 约束说明 |
+| --- | --- | --- |
+| 普通摘要 / 只读研究 | 是（需能力相容） | 记录 `route_reason` 与 `capability_diff` |
+| 用户显式 pin 模型 / profile | 默认否 | 返回明确错误或请求用户确认改选 |
+| Cron / 后台批处理 | 按 job 单独声明 | 配置 `fallbacks: []` 表示 strict |
+| 结构化写工具（改库 / 部署） | 仅完全 schema/tool 等价 | 能力变弱时旧 plan 失效，改出草稿或转人工 |
+| 高敏数据 / 区域限制 | 仅同政策域候选 | 绝不因 5xx 跨越数据边界 |
+| Context Overflow | 否（换小模型更差） | 先执行压缩、检索裁剪、拆任务或 checkpoint |
+| Safety Refusal | 否 | 禁止把安全拒绝当网络错误做 failover |
+
+### 2.4 主模型、辅助模型与四类 Runtime 映射
+
+| 角色 / Runtime | 核心策略与官方文档依据 | 生产必做控制 |
+| --- | --- | --- |
+| Planner / Reviewer | 强推理模型、高 effort、可叠加独立 verifier | 固定 snapshot，不依赖 floating alias |
+| Compressor / Classifier | 低价小模型或本地模型、严格输出 schema | 辅助输出仍为不可信输入，不可改审批状态 |
+| Claude Code | [Model config](https://code.claude.com/docs/en/model-config) 支持 session `/model`、CLI、env 优先级及 Skill/Subagent effort 覆盖 | 自定义 Bedrock ARN 需显式声明 thinking/effort capability |
+| Codex | [Codex Plan](https://help.openai.com/en/articles/11369540-using-codex-with-your-chatgpt-plan) 与 [GPT-5.2-Codex](https://developers.openai.com/api/docs/models/gpt-5.2-codex) 支持 snapshot 与 reasoning effort | 将 snapshot、effort、sandbox 与 `AGENTS.md` 写入同一证据 |
+| OpenClaw | [Model failover](https://docs.openclaw.ai/model-failover) 先 auth rotation 再 fallback；[Cron](https://docs.openclaw.ai/cli/cron) 支持独立 `--fallbacks` | 显式 `/model` 为 strict；自动 fallback 持久化防并发回跳 |
+| Hermes | [Configuring Models](https://hermes-agent.nousresearch.com/docs/user-guide/configuring-models) 拆分 main 与 auxiliary slot；[Provider Routing](https://hermes-agent.nousresearch.com/docs/user-guide/features/provider-routing) 支持参数校验 | 开启 `require_parameters: true` 与零 data collection，尊重 429 `Retry-After` |
+
+## 三、可运行代码与量化算例
+
+### 3.1 零依赖 Python Capability Router 与降级决策器
+
+```python
+from dataclasses import dataclass
+from typing import List, Set, Dict, Any
+
+@dataclass(frozen=True)
+class ModelCandidate:
+    model_id: str
+    provider: str
+    region: str
+    context_k: int
+    capabilities: Set[str]
+    zero_data_retention: bool
+    input_usd_per_1m: float
+    output_usd_per_1m: float
+
+NON_FALLBACK_ERRORS = {"safety_refusal", "context_overflow", "invalid_schema_input"}
+
+def select_route(
+    task: Dict[str, Any],
+    registry: List[ModelCandidate],
+    failure_class: str = "",
+    same_provider_profiles_left: int = 0,
+) -> Dict[str, Any]:
+    # 1. 同 provider 限流优先轮换同租户合法 auth profile，保留缓存与语义一致
+    if failure_class == "rate_limit_429" and same_provider_profiles_left > 0:
+        return {"action": "ROTATE_PROFILE", "target": task["primary"], "reason": "429_same_provider"}
+
+    # 2. 安全拒绝与上下文溢出绝不通过换弱模型绕过
+    if failure_class in NON_FALLBACK_ERRORS:
+        action = "COMPRESS_OR_SPLIT" if failure_class == "context_overflow" else "HUMAN_REVIEW"
+        return {"action": action, "target": None, "reason": failure_class}
+
+    # 3. 显式用户 pin 默认 strict
+    if failure_class and task.get("selection_source") == "user_pinned":
+        return {"action": "STRICT_FAIL", "target": None, "reason": "user_pinned_no_silent_fallback"}
+
+    required = set(task["required_caps"])
+    by_id = {c.model_id: c for c in registry}
+    order = [task["primary"]] if not failure_class else task["fallbacks"]
+
+    for cid in order:
+        cand = by_id.get(cid)
+        if not cand:
+            continue
+        if cand.region not in task["allowed_regions"]:
+            continue
+        if task.get("require_zdr") and not cand.zero_data_retention:
+            continue
+        if cand.context_k < task["min_context_k"]:
+            continue
+        missing = required - cand.capabilities
+        if missing:
+            if task.get("has_write_tools"):
+                continue  # 写操作必须能力完全等价
+            return {
+                "action": "READ_ONLY_DEGRADE",
+                "target": cand.model_id,
+                "reason": f"missing_caps={sorted(missing)}",
+            }
+        return {
+            "action": "ROUTE_FALLBACK" if failure_class else "ROUTE_PRIMARY",
+            "target": cand.model_id,
+            "invalidate_prior_plan": bool(failure_class and task.get("has_write_tools")),
+            "reason": failure_class or "primary_admission",
+        }
+
+    return {"action": "FAIL_CLOSED", "target": None, "reason": "no_compatible_candidate"}
+
+if __name__ == "__main__":
+    reg = [
+        ModelCandidate("pa/code-2026-07-01", "pa", "eu-west", 200,
+                       {"tool_calling", "json_schema", "reasoning"}, True, 3.0, 15.0),
+        ModelCandidate("pa/code-mini-2026-07", "pa", "eu-west", 128,
+                       {"tool_calling", "json_schema"}, True, 0.4, 1.6),
+        ModelCandidate("pb/code-pro-2026-06", "pb", "us-east", 200,
+                       {"tool_calling", "json_schema", "reasoning"}, True, 2.5, 12.0),
+    ]
+    write_task = {
+        "primary": "pa/code-2026-07-01",
+        "fallbacks": ["pb/code-pro-2026-06", "pa/code-mini-2026-07"],
+        "selection_source": "policy_default",
+        "allowed_regions": {"eu-west"},
+        "require_zdr": True,
+        "min_context_k": 128,
+        "required_caps": ["tool_calling", "json_schema", "reasoning"],
+        "has_write_tools": True,
+    }
+    print("429 with spare key:", select_route(write_task, reg, "rate_limit_429", 2))
+    print("5xx overload:", select_route(write_task, reg, "provider_5xx", 0))
+    print("safety refusal:", select_route(write_task, reg, "safety_refusal", 0))
+```
+
+### 3.2 `model_selection_record` 契约与月度 FinOps 量化账本
 
 ```json
 {
@@ -25,134 +195,71 @@
   "role": "planner",
   "selection_source": "policy_default",
   "primary": "provider-a/coding-2026-07-01",
-  "fallbacks": ["provider-a/coding-mini", "provider-b/coding-pro"],
+  "fallbacks": ["provider-a/coding-mini-2026-07", "provider-b/coding-pro-2026-06"],
   "required": ["tool_calling", "json_schema", "context>=128k"],
   "forbidden": ["cross_region", "training_data_collection"],
   "effort": "high",
-  "policy_digest": "sha256:..."
+  "policy_digest": "sha256:41ab90d3"
 }
 ```
 
-## 二、能力契约比模型名称重要
+**量化算例（月均 50,000 次 Coding Agent 运行）**：
+假设每次运行平均包含规划与编码主循环（输入 40k、输出 4k）与辅助操作（压缩、标题、风险预检、网页抽取，输入 30k、输出 2k）：
 
-模型别名会漂移，provider 对同一模型的工具、思考、JSON 或上下文支持也可能不同。每个 route candidate 应有经测试的能力声明：
+| 路由方案 | 主循环单价 (in/out) | 辅助单价 (in/out) | 单次运行成本 | 月度总成本 | 相对全主模型降幅 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 全量主模型（无分流） | USD 3.00 / 15.00 | USD 3.00 / 15.00 | USD 0.300 | USD 15,000 | 0.0% |
+| 角色分流（辅助切小模型） | USD 3.00 / 15.00 | USD 0.30 / 1.20 | USD 0.191 | USD 9,570 | 36.2% |
+| 角色分流 + 75% Prefix Cache | USD 0.75 命中 / 3.00 | USD 0.30 / 1.20 | USD 0.124 | USD 6,195 | 58.7% |
 
-| 能力 | 为什么 Agent 特别在意 | 失败后的安全动作 |
-| --- | --- | --- |
-| Tool/function calling | 计划能否转换成受约束 action | 不执行写工具，重新规划或转人工 |
-| JSON Schema/structured output | 下游 parser、审批和状态机 | 校验失败即阻断，不用自然语言猜字段 |
-| Vision/PDF | 浏览器、截图、文档任务 | 仅降级到文本路径时需声明信息损失 |
-| Context window | repo、会话和证据是否装得下 | 触发分层检索/压缩，不能静默截断 |
-| Reasoning/effort | 复杂规划与成本/时延平衡 | 提升 effort 或改走 verifier，不无限重试 |
-| Region/data policy | 合规与数据外发 | 禁止跨区域 fallback |
-| Safety/refusal 行为 | 高风险动作与输出约束 | 进入人工 review，不以更弱模型绕开 |
+> 注：Prefix Cache 命中后输入按 0.25x 计费（`40k * (0.75 * 0.75 + 0.25 * 3.00) / 1M = USD 0.0525`，加上输出 `USD 0.060` 与辅助 `USD 0.0114` 合计 `USD 0.1239`）。若每 turn 随机切换 provider 导致缓存命中归零，月度将多支出 USD 3,375。
 
-能力以实际 contract test 为真，而不是厂家宣传。测试要覆盖 prompt 模板、工具 schema、长上下文、结构化输出、拒绝、流式、超时、错误码和 token/成本。模型兼容不意味着完整等价。
+## 四、生产踩坑与线上排障清单
 
-## 三、选择与 fallback 状态机
+| 线上现象 | 根因定位 | 关键观测指标 | 最小侵入修复 |
+| --- | --- | --- | --- |
+| 主模型 429 后工具调用突然报 JSON 解析失败 | Fallback 路由到不支持 strict `json_schema` 的底层节点 | `fallback_schema_error_rate` | 在 provider routing 启用 `require_parameters: true` 与能力准入测试 |
+| 费用飙升 2 倍但请求量未变 | 网关按实时延迟逐 turn 切 provider，Prefix Cache 全失 | `prefix_cache_hit_ratio`、`cost_per_run` | Session 级 sticky routing，仅在硬失败或冷却后切换 |
+| 欧洲客户数据在主节点 5xx 时流入美区 | 备用列表未继承租户 `allowed_regions` 与 ZDR 约束 | `cross_region_route_violation` | Registry 强制按数据域预过滤候选，无可用节点时 fail-closed |
+| 别名更新后未发版却出现大量工具幻觉 | 配置使用 floating alias 而非固定 date snapshot | `tool_call_error_by_snapshot` | 生产环境锁定 `model_snapshot`，升级走 Golden Dataset 门禁 |
+| 自定义 Bedrock ARN 未开启 thinking 能力 | Runtime 内建表无法识别自定义部署名，静默降级 | `reasoning_tokens_zero_ratio` | 在 settings 中显式声明 effort、thinking 与 inter-tool capability |
+| 429 切换了其他租户的 API Key 导致计费串账 | Auth profile rotation 池未按 tenant / principal 隔离 | `cross_tenant_credential_use` | Profile 池强绑定 `(tenant_id, principal_scope)`，禁止借用 |
 
-```text
-admission -> selected(primary, profile) -> running
-  -> rotate_profile -> running
-  -> fallback_candidate -> capability_recheck -> running
-  -> strict_failure | human_review | read_only_degrade
-```
+**验收检查表**：
+- [ ] 每个 Agent 角色均定义主模型、允许候选、必需能力、数据域、effort 与预算，禁用全局 floating alias。
+- [ ] `selection_source`、snapshot、provider、region、profile 引用写入不可变 run manifest。
+- [ ] 明确区分 429、5xx、timeout、billing、context overflow、schema failure 与 safety refusal。
+- [ ] 用户 pin、写动作、高敏数据与不兼容 schema 默认 strict；fallback 后旧写计划失效并重验。
+- [ ] 按 candidate bucket 监控 contract 成功率、tool error、cost、TTFT，异常自动摘除。
 
-1. **Resolve。** 先处理 policy allowlist、用户/任务 override、model snapshot、数据地域和必需能力。
-2. **Try primary。** session 尽量 stick 到同模型/profile，保留上下文缓存和一致性。
-3. **Rotate credential。** 若同 provider 有多个合法 auth profile，先按冷却、额度、主体和租户规则轮换；不得跨用户/租户借用 token。
-4. **Classify failure。** 429、overload、可重试 timeout、永久 auth、billing、context overflow、schema/安全拒绝的响应不同。context overflow 不是“换小模型”的理由，应先压缩/拆任务。
-5. **Evaluate fallback。** 对候选做 capability、数据域、成本、工具/输出 schema 和风险 recheck。
-6. **Transition。** 记录失败原因、旧/新模型、profile、选择来源。对于写操作，旧 plan 必须失效并重新 prepare/approve。
+::: details 进阶深挖：60 秒面试辩护脚本与追问话术
+**30 秒总答法**：我把模型路由从字符串 URL 配置升级为 Capability Contract。任务 admission 时按角色、风险、数据域、上下文长度、tool/JSON/视觉能力和预算，选定主模型 snapshot、辅助 slot 与兼容 fallback 链。故障恢复分两阶段：先做同租户、同 provider 的 auth profile rotation，再按失败分类决定是否 fallback。显式用户 pin、生产写操作、高敏数据域与 safety refusal 默认 strict，不静默降级。每次切换把 `selection_source`、失败分类、能力 diff 写入 manifest；只要能力变弱，就废止旧的高风险计划，退回只读、重规划或人工确认。
 
-## 四、严格选择与自动降级的边界
+**加分延展（后 30 秒）**：在 FinOps 侧，把压缩、分类、摘要等辅助任务切给小模型可省约 36% 费用，而保持 session 级 sticky routing 守住 70% 以上 Prefix Cache 命中率，还能再省约 22%。观测上坚持区分 HTTP 200 与业务 Contract 成功率，任何候选模型的 schema 通过率或工具成功率跌破阈值就自动从 Capability Registry 摘除。
+:::
 
-| 场景 | 是否可自动 fallback | 说明 |
-| --- | --- | --- |
-| 普通摘要/只读研究 | 可，候选能力相容 | 仍记录 route reason |
-| 用户明确 pin 的模型/profile | 默认否 | 返回失败或请求用户改选 |
-| cron/后台任务 | 可按 job 独立定义 | 配置 `fallbacks: []` 表示 strict |
-| 结构化写工具 | 仅完全 schema/tool 等价时 | 否则只生成草稿或人工审查 |
-| 高敏数据/区域限制 | 仅同政策域候选 | 不因 5xx 跨域 |
-| 上下文超限 | 通常否 | 先压缩、检索、拆分或 checkpoint |
-| 安全拒绝/内容策略 | 否 | 不能使用弱模型绕过限制 |
+## 五、延伸阅读与关联实验
 
-“Fallback 成功”应有两个指标：provider response 成功和业务 contract 成功。后者包含 JSON 解析、工具参数、权限、最终 effect 与用户体验；只看 HTTP 200 会掩盖大量事故。
+- 内部学习路径：[Workflow 与 Agent 边界决策](/learn/l3-advanced/02-workflows-vs-agents)、[生产评测与 Judge 体系](/learn/l4-mastery/02-production-evals-judge)、[可靠性、可观测与 FinOps 治理](/learn/l4-mastery/06-reliability-observability-finops)
+- 关联实战手册：[MaaS 平台生产化高频问答](/interview/maas-production-qna)、[LLM 评测与发布门禁实战](/interview/evaluation-release-gates)、[Agent 自动化与后台编排生产设计](/interview/agent-automation-orchestration-playbook)
+- 官方外部参考：[Claude Code Model Config](https://code.claude.com/docs/en/model-config)、[OpenClaw Model Failover](https://docs.openclaw.ai/model-failover)、[Hermes Fallback Providers](https://hermes-agent.nousresearch.com/docs/user-guide/features/fallback-providers/)、[Hermes Provider Routing](https://hermes-agent.nousresearch.com/docs/user-guide/features/provider-routing)
 
-## 五、主模型、辅助模型与子 Agent 的分工
+## 六、高频面试追问
 
-把每件事交给主模型常常最贵、最慢，也会将业务上下文发送到不需要它的服务。推荐 role profile：
+**Q1：为什么 `context_overflow` 不应该触发自动 fallback？**
+多数 fallback 链是从大/强模型切向小/备用模型，窗口通常相等或更小，切换只会连续报错并浪费重试延迟。正确动作是进入确定性压缩瀑布（去重工具输出、结构化摘要、拆分任务或外部 checkpoint），只有当主模型本身窗口受限且备选为显式大窗口长上下文模型时才可路由升级。
 
-| 角色 | 优先指标 | 常见策略 |
-| --- | --- | --- |
-| Planner / high-risk reviewer | 推理、工具可靠性、长上下文 | 强模型、高 effort、可用 verifier |
-| Coder / fixer | 代码/工具轨迹、repo context | coding model、worktree、测试门禁 |
-| Compressor / title / classifier | 低成本、稳定格式、隐私 | 小模型或本地模型，固定 schema |
-| Vision / browser observation | 多模态、延迟 | 专用视觉模型，最小截图 |
-| Approval risk scorer | 保守、可解释、fail closed | 独立模型，不能直接批准高危写 |
-| Cron 批处理 | 单价、吞吐、重试 | job profile、上限、显式 fallback |
+**Q2：OpenRouter / 聚合网关按价格自动选底层 provider 有什么隐患？**
+不同底层托管商对同一开源权重可能采用不同量化精度、截断 `tool_choice` 参数、关闭 strict JSON grammar，甚至开启请求数据留存。必须配置 `require_parameters: true`、显式 allowlist/denylist 与零数据留存策略，并按 `(model, provider)` 细粒度跑 contract test。
 
-辅助模型的输出依然是不可信 input。压缩模型不能改变审批状态，风险分类模型不能取代业务授权；它们只是控制面建议或受 schema 约束的中间工件。
+**Q3：为什么切换 fallback 模型后不能沿用原模型已经生成的写操作 plan？**
+工具参数构造、边界条件校验与错误恢复策略高度依赖模型推理能力。弱模型按强模型的抽象计划执行时，容易遗漏前置校验或误填破坏性参数。涉及写库、发版或外发时，fallback 必须使旧 plan 失效，重新执行 prepare、policy check 与审批。
 
-## 六、四类 Runtime 映射
+**Q4：如何在“主模型 429 突发”时避免多租户互相拖垮？**
+建立三层配额隔离：同 provider 下按租户绑定独立 auth profile 与 token bucket；对后台 cron 与交互式用户流量分离队列与 priority class；429 响应严格尊重 `Retry-After` 并加随机抖动（jitter）进入冷却，避免惊群重试打穿备用模型。
 
-### Claude Code：model alias、effort 与子 Agent 覆盖
+**Q5：为什么不能用自然语言写“请多思考一下”替代 `reasoning_effort` 参数？**
+自然语言提示对思考 token 消耗无硬上限且跨版本不可控，容易导致简单查询耗时暴涨或账单失控。把 `effort` 作为显式路由参数（如 `low`/`medium`/`high`），才能与任务角色、SLO、预算配额及离线评测分桶一一对应。
 
-[Claude Code Model configuration](https://code.claude.com/docs/en/model-config) 支持 session `/model`、启动参数、环境变量和 settings 的优先级；alias 会随 provider 推荐版本演进，因此要求稳定行为时要 pin 完整 model name。它还支持 effort level，且 Skill/Subagent frontmatter 可以覆盖 session effort。工程上把 effort 当作可计费、可评测的 route 参数：低 effort 只用于窄任务，高/更高 effort 用于复杂 planning/review，不能用自然语言 “多想想” 代替配额和评测。
-
-该文档也指出自定义 Bedrock ARN/部署名可能无法被内建识别，应显式声明支持的 effort、thinking、tool 间思考等 capability。否则配置可能看似选择了模型，实际 Runtime 已禁用了依赖的特性。
-
-### Codex：模型选择、snapshot 与环境契约
-
-Codex CLI/IDE 可由 model picker、`-m` 或 `config.toml` 选择支持的模型；用量会受代码库规模、任务复杂度、长 session 和执行位置影响。[Using Codex with your ChatGPT plan](https://help.openai.com/en/articles/11369540-using-codex-with-your-chatgpt-plan) 对需要稳定可复现 API 行为的服务，不应依赖 floating name：OpenAI 的模型文档说明 snapshot 可以锁定具体版本，且 reasoning effort 是能力/成本维度的一部分。[GPT-5.2-Codex model](https://developers.openai.com/api/docs/models/gpt-5.2-codex)
-
-生产 Coding Agent 应把 model snapshot、reasoning effort、sandbox、`AGENTS.md`、工具 schema 和 task evidence 一起固定。切换模型后旧的 code-review/approval 结论不能自动沿用，必须对 head SHA 与新 route 重新验证。
-
-### OpenClaw：先 profile rotation，再 model fallback
-
-[OpenClaw Model failover](https://docs.openclaw.ai/model-failover) 清晰分成两阶段：当前 provider 内 auth profile rotation/cooldown，之后才进入 `agents.defaults.model.fallbacks`。session 自动选择可以在 fallback 后持久化自己的 override 以避免并发状态回跳；用户显式 `/model` 选择则是 strict，不会悄悄答成另一个模型。这个语义非常适合面试回答“何时应可用性优先，何时应用户/业务意图优先”。
-
-OpenClaw 的 image/PDF 模型是独立 surface，cron 又可单独提供 `--model`、`--fallbacks` 和 thinking override；若指定模型不可用，cron 直接报验证错误而不是回落到默认模型。[OpenClaw Models](https://docs.openclaw.ai/concepts/models) [OpenClaw Cron](https://docs.openclaw.ai/cli/cron)
-
-### Hermes：主循环、辅助 slot 与 provider routing
-
-[Hermes Configuring Models](https://hermes-agent.nousresearch.com/docs/user-guide/configuring-models) 将 main model 与 vision、compression、web extraction、approval、MCP helper 等 auxiliary slot 分开。其 [Fallback Providers](https://hermes-agent.nousresearch.com/docs/user-guide/features/fallback-providers/) 支持同 provider credential pool、主模型跨 provider fallback，以及辅助任务专属 fallback chain；但 429 的 `Retry-After` 是请求约束，不能被当作随意绕开显式 provider 选择的理由。
-
-通过 OpenRouter 的 provider routing，还可按价格、延迟、吞吐排序或 allow/deny 特定底层 provider，设置 `require_parameters: true` 防止路由后静默丢掉 tool 等参数，并可禁止 data collection。[Hermes Provider Routing](https://hermes-agent.nousresearch.com/docs/user-guide/features/provider-routing) 这应映射到企业数据策略与 capability contract，而不只是“挑便宜的”。
-
-## 七、系统设计题：多 Runtime Agent 的模型控制面
-
-**题目：公司同时运行 Coding Agent、客服 Agent 和巡检 Cron，接入多家模型。设计一个既省钱又不会错误降级的模型控制面。**
-
-```text
-Task admission -> model policy / capability registry -> route planner
-  -> profile resolver -> Runtime adapter -> model provider
-  -> tool gateway / effect gate
-  -> route trace + quality/cost feedback -> policy rollout
-```
-
-设计回答：
-
-1. Capability Registry 保存 model snapshot/provider/region、工具、JSON、vision、context、effort、价格、数据训练与评测版本，不允许把 alias 当稳定 contract。
-2. Policy 根据 tenant、任务 role、数据分类、写风险、SLA/预算选择 primary/fallback；高风险 role 设置 strict fallback 或只读降级。
-3. Runtime Adapter 适配 Claude Code effort/subagent、Codex model/config、OpenClaw profile+fallback、Hermes main/auxiliary/provider routing，并记录 effective selection。
-4. Route Planner 先做同主体、同 provider 的 profile rotation，后做兼容 fallback；每次 transition 写 route reason、error class、capability diff 和 cooldown。
-5. Tool Gateway 重新检查 fallback 模型的结构化输出、权限和 approval，写操作需要新的 prepare/commit 证据。
-6. Eval/observability 按 route bucket 统计 task success、schema success、tool error、fallback rate、cost、latency、safety refusal 和用户满意度；某候选退化时从 registry 摘除而不等待全局事故。
-
-## 八、验收清单
-
-- [ ] 每个 Agent 角色是否有主模型、允许候选、必需能力、数据域、effort 和预算，而不是一个全局别名？
-- [ ] alias/model snapshot/provider/region/capability/profile 是否写入 run manifest？
-- [ ] 是否区分 auth rotation、429/overload、billing、timeout、context overflow、schema failure 与 safety refusal？
-- [ ] 显式用户 pin、写动作、高敏数据和不兼容 schema 是否默认 strict？
-- [ ] fallback 后是否重新验证 JSON/tool schema、policy、approval 和 effect，而非复用旧计划？
-- [ ] 是否对主/辅模型、cron/子 Agent 分别设置最小化上下文、成本与 fallback policy？
-- [ ] 是否按 candidate 观测 route reason、质量、工具成功、成本、延迟和安全指标，并有自动摘除/回滚？
-
-## 延伸阅读
-
-- [Claude Code Model configuration](https://code.claude.com/docs/en/model-config)：model alias、effort、subagent/Skill 覆盖与自定义 capability。
-- [OpenClaw Model failover](https://docs.openclaw.ai/model-failover)：profile rotation、strict selection、cooldown 与可观测 fallback。
-- [Hermes Fallback Providers](https://hermes-agent.nousresearch.com/docs/user-guide/features/fallback-providers/)：主模型与辅助任务的不同降级链。
-- [Hermes Provider Routing](https://hermes-agent.nousresearch.com/docs/user-guide/features/provider-routing)：底层 provider 选择、参数兼容与数据采集策略。
+**Q6：怎么验证厂商宣传的“兼容 OpenAI Tool Calling”是不是真的可用？**
+上线前在 Capability Registry 跑自动化 contract suite：覆盖嵌套 JSON Schema、必填字段缺失、并行多工具调用、长上下文（如 100k）下工具名保真、空结果/错误栈恢复、流式 chunk 拼接、拒绝响应与精确 token 计数；全部通过才签发 `verified` 状态进入生产路由。

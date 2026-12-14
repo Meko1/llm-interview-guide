@@ -1,154 +1,240 @@
-# Dify 与 Coze 工作流：低代码 Agent 的生产化面试指南
+---
+title: "Dify 与 Coze 工作流生产治理：多环境发布、隔离与迁移边界"
+stageId: l3-advanced
+trackRole: deep-dive
+order: 169
+difficulty: 进阶
+readingTime: 17 分钟
+updated: "2026-12"
+prerequisites:
+  - text: Dify 与低代码智能工作流（基础功能姊妹页）
+    link: /engineering/dify-workflow
+  - text: Agent 工作流工程化
+    link: /agent/workflow-engineering
+outcomes:
+  - 掌握 Dify 与 Coze 在交付形态、数据驻留、DSL 可移植性与运维治理上的生产选型差异
+  - 设计多环境 DSL 晋级流水线、四类不可变版本快照、RBAC 配额与多租户隔离方案
+  - 落实 Webhook/代码节点沙箱边界，并用量化阈值判断何时从低代码迁出至代码框架
+---
 
-> Dify、Coze 都能让团队很快做出“看起来已经可用”的 AI 应用。面试的分水岭不在会不会画流程，而在你能否讲清：平台替你解决了什么、没有替你解决什么，以及复杂业务为何要保留代码控制面。
+# Dify 与 Coze 工作流生产治理：多环境发布、隔离与迁移边界
 
-## 一、先把平台定位说准确
+> **定位与姊妹页分工**：与 [Dify 与低代码智能工作流](/engineering/dify-workflow) 明确分工——姊妹页负责 Dify 的核心概念、Chatflow / Workflow / Knowledge / Tool 节点功能与基础搭建；**本文专注 Dify vs Coze 的生产运维治理**，包括多环境 DSL 晋级、RBAC / 配额 / 多租户隔离、Webhook 与代码节点沙箱边界，以及从低代码迁出至代码优先框架的量化阈值。通用状态机与补偿见 [Agent 工作流工程化](/agent/workflow-engineering)；事件连接器自动化见 [n8n AI 工作流生产化](/agent/n8n-ai-workflow-production)；面试速答见 [Dify 低代码工作流生产化高频问答](/interview/dify-production-qna)。
 
-Dify 是面向 LLM 应用构建的开源平台，文档把模型、提示编排、知识库、Agent 和低代码 Workflow 作为一体化能力；它特别适合企业内的应用验证、知识问答与业务团队参与维护。Coze 提供面向 Agent/应用构建与开放能力的产品化入口，适合快速组合模型、插件/工具、知识、工作流与发布渠道。两者共同点是“把若干 AI 原语可视化”，不是替代领域系统、权限系统和审计系统。
+## 一、问题定义与 2025-2026 现状校准
 
-| 问题 | Dify / Coze 画布能加速 | 仍需要企业工程承担 |
+Dify 与 Coze 的共同价值是把模型调用、Prompt 编排、RAG 检索与插件工具可视化，让业务专家能快速验证场景。但**画布能加速的是应用编排层，不能替代企业的身份认证、权限控制、交易事务与审计系统**。
+
+| 工程问题 | Dify / Coze 画布能加速 | 仍须由企业工程控制面承担 |
 | --- | --- | --- |
-| Prompt 与模型试验 | 节点配置、参数调整、可视化调试 | 版本、灰度、回归集、成本策略 |
-| RAG 问答 | 知识接入、检索节点、引用生成 | 文档 ACL、数据分级、索引生命周期 |
-| 工具调用 | HTTP/插件/工作流节点组合 | 身份、授权、幂等、审计、补偿 |
-| 应用交付 | 预览、API、嵌入或渠道发布 | SLA、灾备、租户隔离、监控告警 |
-| 业务流程 | 条件、循环、变量、人工协作 | 长事务、复杂状态机、强一致性 |
+| Prompt 与模型试验 | 节点可视化配置、即时预览调试 | 多环境晋级、灰度发布、`Golden Dataset` 回归 |
+| RAG 知识问答 | 文档导入、切分、检索节点、引用 | 检索前文档 ACL、密级分级、生效期/删除同步 |
+| 外部工具调用 | HTTP / 插件 / 工作流节点串联 | `Tool Gateway` 鉴权、幂等键、限流、审计、Saga 补偿 |
+| 应用交付与运维 | WebApp、API、IM 渠道快速发布 | SLA 保障、多租户配额隔离、灾备备份、费用归因 |
+| 复杂业务流程 | 条件分支、循环、变量传递 | 跨天长事务、复杂有环状态机、强一致性写操作 |
 
-面试开场可以这样说：
+**2025-2026 现状校准**：企业架构已跳过“低代码 vs 代码框架二选一”的争论。Dify 凭借开源自托管与 YAML DSL 成为私有化知识应用与内部工作流主力；Coze 兼具多渠道快速分发与开源化演进能力，适合面向外部触点与敏捷业务试验。生产落地普遍采用**双层控制面**：低代码平台承接前台提示词、知识运营与只读/草稿流，所有核心写操作和敏感数据访问统一下沉至后端 `Tool Gateway` 与代码化服务。
 
-> 我把 Dify/Coze 当作 AI 应用编排层和业务验证层。它们让 Prompt、知识库和轻量流程的迭代更快；但凡涉及身份、资金、订单、合同、权限或长期状态，我会经由后端 Tool Gateway 和代码化工作流执行，平台不能直接成为核心交易系统。
+## 二、核心机制、架构与选型对比
 
-## 二、Dify 的面试回答要点
+### 1. Dify vs Coze 生产运维维度对比
 
-### Chatflow、Workflow、知识库、工具如何分工
+| 评估维度 | Dify（以开源自托管/企业版为主） | Coze（SaaS / 开放平台 / 自托管生态） | 关键核验点 |
+| --- | --- | --- | --- |
+| 交付与数据驻留 | 原生支持 VPC / 私有 K8s 部署，数据与日志不出域 | SaaS 渠道触达极快；私有化需评估版本功能一致性 | 敏感文档、日志与模型 Key 的合规边界 |
+| DSL 可移植性 | 支持导出标准 YAML DSL，可纳入 Git 做 diff 与 lint | 导出/开放 API 能力随版本与部署形态差异较大 | 能否实现无手工点击的 CI/CD 晋级 |
+| 业务可维护性 | 适合内部产品/运营/研发协同维护知识库与流程 | 强在 Bot、插件生态与 IM/小程序快速上线 | 谁改 Prompt、谁管凭证、谁有发布审批权 |
+| 多租户与隔离 | 需结合 Workspace、外部 SSO 与自建模型/工具网关 | 依赖平台空间权限与租户映射 | 渠道用户 ID 必须映射内部 `principal` |
+| 退出与迁移成本 | 中（DSL 可解析映射，核心逻辑下沉网关后更低） | 中高（若重度绑定平台私有插件与渠道状态） | 禁止把核心领域规则写死在画布节点里 |
 
-- **Chatflow**：适合多轮交互入口。关注会话、追问、流式体验与用户上下文，但不能把聊天记录误当作权威业务状态。
-- **Workflow**：适合输入到输出的任务链，例如“上传合同 -> 提取字段 -> 检索模板 -> 草拟修改建议 -> 审批 -> 生成报告”。流程骨架应尽量确定，模型节点只处理不确定语义。
-- **Knowledge/RAG**：解决“回答依据来自哪里”。企业生产必须将租户、部门、文档密级、有效期和删除状态带进检索过滤，而不是命中后再让模型不要泄露。
-- **Tool/插件/HTTP**：把外部能力暴露给工作流。真正的工具执行要放到服务端网关，平台只拿最小权限的调用凭证和受控 schema。
+### 2. 多环境 DSL 晋级流水线与四类版本对象
 
-### Dify 画布的变量为什么经常出事故
-
-画布变量很容易形成隐式耦合：上游 Prompt 改了字段名，下游条件分支默默拿到空值；模型偶尔输出数组、偶尔输出字符串，代码节点再临时修补；同一个变量同时表达“用户原文”“清洗结果”“最终业务 ID”。解决方法不是在每个节点加更多 Prompt，而是建立变量字典：
-
-| 变量类别 | 例子 | 规则 |
-| --- | --- | --- |
-| 原始输入 | `raw_user_text` | 不覆盖，保留溯源 |
-| 结构化事实 | `invoice.vendor_id` | 经过 Schema 和业务校验 |
-| 模型候选 | `intent_candidate` | 不能直接触发写操作 |
-| 策略结果 | `risk_level` | 由规则/策略服务产出 |
-| 副作用回执 | `ticket_id` | 必须含幂等键与外部版本 |
-
-将变量、节点入出参和失败码形成“工作流接口文档”，再用典型输入跑回归。低代码项目也需要这种接口意识。
-
-### Dify 从 PoC 到生产的毕业路径
-
-1. **冻结验证资产**：导出/记录画布版本、Prompt、知识切分与检索参数、工具定义、模型配置和高频用户问题。
-2. **采集真实 bad case**：不是只留成功对话，还要收集越权请求、空检索、工具失败、长文档、模糊需求和人工纠正。
-3. **在平台外补控制面**：统一身份、租户 ACL、模型网关、Tool Gateway、审计、评测、费用归因和告警。
-4. **拆出核心事务**：把创建订单、合同提交、权限修改、支付等操作做成后端 API；低代码工作流只发起提案和读取结果。
-5. **按风险分层上线**：先只读建议模式，再小流量半自动模式，最后在明确策略和审批下开放有限写操作。
-
-这里的关键不是“迁走所有节点”。适合运营维护的知识问答、表单处理、内容草稿仍可留在 Dify；应该毕业的是状态复杂、风险高、需要严格测试和恢复的核心链路。
-
-## 三、Coze 工作流的工程答法
-
-Coze 的实战项目往往从“Bot + 工具 + 工作流”起步。回答时先讲清业务对象、工具契约和发布边界，再谈节点。可用下面这个抽象：
+严禁运营或研发直接在生产画布点击“保存并发布”。标准晋级链路如下：
 
 ```text
-渠道/应用入口 -> 会话或任务上下文 -> Coze 工作流
-                  |-> 语义分类/信息抽取
-                  |-> 知识与只读工具
-                  |-> 结构化提案
-                  -> 企业 Tool Gateway -> 领域系统
+Dev Workspace (草稿调试)
+  -> 导出 YAML DSL -> Git PR（静态安全/变量 Lint + Peer Review）
+  -> Staging 环境（自动导入 + Golden Dataset 离线门禁 + 权限越权测试）
+  -> 人工发布审批 -> Prod 环境（签发不可变 release_id + 5%/20%/100% 灰度）
+  -> 异常指标触发 -> 按上一 release_id 一键回滚
 ```
 
-### 关键边界一：会话状态不等于业务事实
+每次 `release_id` 必须同时锁定 **四类独立版本**，缺一不可：
 
-用户在对话里说“把上次报价再发一次”，会话记忆可帮助定位上下文，但最终动作必须到 CRM/报价服务重新查询客户、报价版本、发件权限和审批状态。模型记忆和平台变量只能提供线索，业务系统记录才是事实源。
-
-### 关键边界二：插件/工具不应拥有过大权限
-
-工具定义需要至少包含：用途、动作类型、输入 Schema、输出 Schema、数据范围、需要的授权、是否可重试、是否幂等、风险等级。将“搜索客户”和“修改客户等级”拆成两个工具；后者要求审批令牌。不要用一个万能 `execute_sql` 或 `call_internal_api` 给 Agent 自由发挥。
-
-### 关键边界三：发布渠道不等于安全边界
-
-无论应用被嵌到 Web、IM、客服入口还是 API，最终都应由企业后端鉴别真实用户、租户和会话。渠道传来的用户标识需要映射为内部 principal；工具调用只能使用这个 principal 派生的短期授权，不能使用平台管理员的永久密钥。
-
-## 四、Dify 与 Coze 的选型面试题
-
-### Q：二者怎么选？
-
-不要用“谁更强”回答。按以下五维给出约束：
-
-| 维度 | 更应关注的问题 |
-| --- | --- |
-| 交付形态 | 内部应用、自部署、开放平台、渠道触达，哪个是首要目标？ |
-| 数据边界 | 文档、日志、凭证是否需要留在受控网络？ |
-| 业务可维护性 | 谁改 Prompt、谁维护知识、谁审核发布？ |
-| 工程复杂度 | 是否有长任务、复杂状态、跨系统事务、严格 SLA？ |
-| 退出成本 | 工作流、工具契约、评测资产能否迁移或复用？ |
-
-好的回答是：“我们先按数据合规、渠道与团队角色筛选，再用同一组场景做 PoC；不把业务逻辑锁在某个平台私有变量中，领域动作统一走 Tool Gateway，因此可以保留迁移能力。”
-
-### Q：低代码平台里如何做版本管理？
-
-至少有四种版本：应用/工作流定义、Prompt 模板、知识库索引、工具与模型配置。发布创建不可变 `release_id`，每次 run 记录它；生产编辑走草稿、评审、测试、灰度、回滚，而不是直接点保存。能够导出的工作流定义应进入 Git；不能完整导出的配置也要通过变更单、截图/快照和接口清单补齐证据。
-
-### Q：如何防止业务人员误改线上流程？
-
-角色最小化：业务方可编辑草稿和知识内容，发布权限与凭证权限交给不同角色；环境隔离：开发/测试/生产使用不同模型 Key、知识库和第三方沙箱；发布门禁：结构检查、黄金集、权限测试、成本上限检查；关键写操作永远不因画布编辑而自动放开。
-
-## 五、企业知识库工作流案例
-
-### 场景
-
-员工问“差旅标准是多少，能否报销机场停车费？”系统需要按所在公司、职级、出差城市、制度生效日期给出引用答案；若用户要提交报销单，只能创建草稿，最终提交走审批系统。
-
-### 可靠流程
-
-1. SSO 网关把用户身份、部门、职级与数据域写入请求上下文。
-2. 工作流抽取问题中的地点、费用类别、日期；抽取结果必须通过枚举和日期校验。
-3. RAG 检索加入 `tenant`、`policy_scope`、`effective_at` 过滤，返回文档片段、版本与页码。
-4. LLM 只基于检索证据生成回答；无证据时明确追问或拒答，不能补全政策。
-5. 若用户要求创建草稿，平台调用只读的“报价/政策校验”工具，得到结构化建议。
-6. 创建草稿由 Tool Gateway 调报销服务，带用户主体、审批前状态和幂等键；工作流只展示回执。
-7. 全链路记录命中文档、答案引用、模型版本、工具回执和用户反馈，进入评测集。
-
-### 面试亮点
-
-这不是“RAG + 一个 API”而已。你要明确指出：权限过滤发生在检索前，制度有效期是检索条件，写动作只能创建草稿，最终业务提交由审批系统把关，平台不持有报销系统的管理员凭证。
-
-## 六、常见失败模式与修复
-
-| 症状 | 根因 | 修复 |
+| 版本对象 | 典型漂移风险 | 生产固化方式 |
 | --- | --- | --- |
-| 改了 Prompt 后下游全乱 | 隐式变量与无 Schema 输出 | 定义变量契约、结构化输出、契约回归 |
-| 同一请求重复建单 | 超时后整条流程重跑 | 外部动作使用幂等键并查询回执 |
-| 用户看到了其他部门制度 | 先全库检索再靠 Prompt 保密 | ACL/元数据过滤前置到检索层 |
-| 平台日志里有敏感数据 | 默认记录完整输入输出 | 脱敏、分级、加密、引用化存储 |
-| 画布越来越难改 | 一个流程混合了业务规则、模型、写操作 | 模块化子流程，关键动作迁入领域服务 |
-| 输出偶发不合法 | 只要求“请返回 JSON” | Schema/解析器/重试/人工兜底 |
+| 工作流 DSL 定义 | 节点连线或条件分支被临时改动 | Git commit SHA + 导出 YAML 哈希 |
+| Prompt 模板与模型参数 | 改一句话导致下游 JSON 解析失败 | 绑定模板版本号、`temperature` 与模型快照 ID |
+| 知识库索引版本 | 文档重切分或 Embedding 模型升级改变召回 | 记录 `kb_id + index_version + chunk_config` |
+| 工具与插件 Schema | 后端 API 字段变更引发 400/空值 | 锁定 OpenAPI / MCP Schema 版本号 |
 
-## 七、项目讲法模板
+### 3. RBAC、配额与变量字典治理
 
-> 我们先用 Dify/Coze 完成制度问答与工单草稿的 PoC，让业务团队能迭代 Prompt、知识与轻量路由。随后发现核心风险不是模型回答，而是多租户知识隔离、第三方凭证和重复建单。因此我们把 SSO、ACL 检索、工具鉴权、幂等、审批和审计下沉到后端网关；平台只拿到最小化的工具接口。每个发布版本与模型、Prompt、知识索引、工具 Schema 形成快照，用真实 bad case 做回归。这样既保留了低代码的迭代效率，也让关键业务动作满足可追溯和可恢复要求。
+| 角色 | Dev 草稿 | Staging 回归 | Prod 发布 | 凭证/API Key | 典型配额与限流 |
+| --- | --- | --- | --- | --- | --- |
+| 业务运营 / 知识管理员 | 读写知识与草稿 | 只读 | 无 | 不可见 | 单租户日 Token 上限 + 文档上传大小限制 |
+| 应用 / 提示词工程师 | 读写 DSL | 触发评测 | 提 PR 申请 | 仅引用凭证 ID | 按应用划分 RPM / TPM 预算 |
+| 发布审批人 / 平台运维 | 只读 | 审批 | 执行发布/回滚 | Secret Manager 托管 | 全局并发保护 + 告警熔断阈值 |
 
-## 八、高频追问速答
+为消除画布常见的**隐式变量耦合**（上游改字段名，下游静默拿到空值），团队必须强制**五类变量命名前缀字典**：
 
-**Q：平台能否直接访问数据库？**
-不建议。应经由只读查询服务或受控 Tool Gateway，服务端完成租户过滤、查询白名单、行数限制、审计和脱敏；写库必须更严格地经过领域 API 与审批。
+| 变量类别 | 命名示例 | 约束规则 |
+| --- | --- | --- |
+| 原始输入 | `raw_user_text` | 只读不覆盖，保留审计溯源 |
+| 结构化事实 | `fact_invoice_vendor_id` | 经 Schema 与后端业务校验 |
+| 模型候选 | `cand_intent_label` | 概率输出，禁止直接触发写操作 |
+| 策略结果 | `policy_risk_level` | 仅由规则/策略服务产出 |
+| 副作用回执 | `receipt_ticket_id` | 必含 `idempotency_key` 与外部版本 |
 
-**Q：如何度量 Dify/Coze 项目价值？**
-业务上看任务完成率、人工节省、响应时延和满意度；工程上看引用正确率、Schema 合法率、工具成功率、人工接管率、权限拒绝率、重复副作用为零与单位任务成本。
+### 4. Webhook 与代码节点（Code Node）沙箱边界
 
-**Q：是否应该把所有流程迁到 LangGraph？**
-不应该。稳定轻量的运营流程留在低代码平台更高效；只有复杂状态、长任务、强测试/高风险交易、严格 SLO 的路径需要代码化运行时。选型按风险和维护成本，而非技术信仰。
+- **Code 节点硬隔离**：Dify 等平台的 Code 节点必须运行在独立沙箱容器（禁用 root、只读根文件系统、独立 seccomp/AppArmor、关闭外网出口），单次执行设 CPU/内存/时长硬限（例如 `256 MB` / `3 s`），禁止在 Code 节点 `import` 网络请求库或拼接动态 SQL。
+- **HTTP / Webhook 节点防 SSRF**：出口流量强制经正向代理（如 Squid/SSRF Proxy），阻断 `127.0.0.0/8`、`10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16` 与云元数据地址 `169.254.169.254`，仅放行企业 `Tool Gateway` 域名白名单。
+- **入站 Webhook 防护**：验 HMAC 签名、时间戳窗（如 `<= 300 s`）、请求体大小上限与租户级速率限制。
 
-## 九、官方资料
+### 5. 何时迁出低代码（量化毕业阈值）
 
-- [Dify 应用创建与节点化工作流](https://docs.dify.ai/en/guides/application-orchestrate/creating-an-application)
-- [Dify Knowledge 与检索能力介绍](https://docs.dify.ai/guides/knowledge-base/retrieval)
-- [Coze Open Docs](https://www.coze.com/open/docs)
-- [AI 工作流工程化](/agent/workflow-engineering)
-- [Dify 低代码工作流生产化高频问答](/interview/dify-production-qna)
+不要把“迁移到代码框架”视为平台失败，而是按风险与复杂度触发分层毕业：
+
+| 评估指标 | 保留低代码画布 | 混合架构（下沉 Gateway） | 迁出至 LangGraph / Temporal / Spring AI |
+| --- | ---: | ---: | ---: |
+| 单工作流节点数 | `<= 15` | `16 - 35` | `> 35` 或含多层嵌套循环 |
+| 单任务最长耗时 (s) | `<= 30` | `31 - 300` | `> 300`（含跨天审批/长事务） |
+| 目标可用性 SLO | `<= 99.5`% | `99.9`% | `>= 99.95`% |
+| 日均请求量 (QPS 峰值) | `< 10` | `10 - 50` | `> 50` 且对尾延迟敏感 |
+| 写操作 / 资金风险 | 只读问答 / 内部通知 | 仅创建草稿 / 人工审批 | 跨系统强一致写入 / Saga 补偿 |
+
+## 三、可运行配置与 DSL 发布前静态门禁脚本
+
+下面给出两段可直接接入 CI/CD 的产出：（1）四维版本锁定清单；（2）零外部依赖 Python 3.11 DSL 静态门禁脚本（拦截明文密钥、SSRF 内网地址、超长无超时节点与不合规变量命名）。
+
+```yaml
+# release_manifest.yaml — 随每次 Prod 发布写入不可变审计记录
+release_id: "rel-travel-qa-20261204-01"
+env: "production"
+dsl_commit: "a94f21c"
+dsl_sha256: "e3b0c44298fc1c149afbf4c8996fb924"
+model_bindings:
+  classifier: { provider: "llm-gateway", model: "qwen-plus-2026-09", timeout_s: 6, temperature: 0.0 }
+  answerer:   { provider: "llm-gateway", model: "gpt-4.1-mini", timeout_s: 12, temperature: 0.1 }
+knowledge_index: { kb_id: "kb_hr_travel", index_version: "2026.12.01", acl_required: true }
+tool_gateway_schema: "openapi-expense-draft-v2.3"
+eval_gate: { dataset: "travel_golden_v4", citation_acc: 0.96, schema_valid: 0.995, acl_leak: 0 }
+rollout: { stages_percent: [5, 20, 100], rollback_on_5xx_rate: 0.01 }
+```
+
+```python
+import ipaddress
+import re
+from urllib.parse import urlparse
+
+SECRET_PATTERNS = [
+    re.compile(r"sk-[A-Za-z0-9]{16,}"),
+    re.compile(r"(?i)(api_key|authorization|bearer|password)\s*[:=]\s*['\"][^'\"$]{8,}"),
+]
+ALLOWED_VAR_PREFIXES = ("raw_", "fact_", "cand_", "policy_", "receipt_")
+FORBIDDEN_IMPORTS = re.compile(r"\b(requests|urllib|socket|subprocess|os\.system|eval|exec)\b")
+
+def is_private_host(url: str) -> bool:
+    host = (urlparse(url).hostname or "").strip().lower()
+    if host in ("localhost", "metadata.google.internal"):
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+        return ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved
+    except ValueError:
+        return False
+
+def lint_dsl(dsl: dict) -> list[str]:
+    violations: list[str] = []
+    blob = str(dsl)
+    for pat in SECRET_PATTERNS:
+        if pat.search(blob):
+            violations.append(f"hardcoded_secret:{pat.pattern[:24]}")
+    for node in dsl.get("nodes", []):
+        nid, ntype = node["id"], node["type"]
+        for out_var in node.get("outputs", []):
+            if not out_var.startswith(ALLOWED_VAR_PREFIXES):
+                violations.append(f"{nid}:bad_var_prefix:{out_var}")
+        if ntype == "http-request":
+            url = node.get("url", "")
+            if is_private_host(url):
+                violations.append(f"{nid}:ssrf_private_url:{url}")
+            if node.get("timeout_s", 0) <= 0 or node["timeout_s"] > 15:
+                violations.append(f"{nid}:missing_or_high_timeout")
+        elif ntype == "code":
+            code = node.get("code", "")
+            if FORBIDDEN_IMPORTS.search(code):
+                violations.append(f"{nid}:forbidden_sandbox_import")
+            if len(code.splitlines()) > 60:
+                violations.append(f"{nid}:code_node_too_large_move_to_service")
+        elif ntype == "llm" and not node.get("output_schema"):
+            violations.append(f"{nid}:missing_output_schema")
+    return violations
+
+if __name__ == "__main__":
+    sample_dsl = {
+        "nodes": [
+            {"id": "n1", "type": "llm", "outputs": ["intent"], "output_schema": None},
+            {"id": "n2", "type": "http-request", "url": "http://169.254.169.254/latest/meta-data", "timeout_s": 30},
+            {"id": "n3", "type": "code", "code": "import subprocess\nprint(1)", "outputs": ["fact_ok"]},
+        ]
+    }
+    print("violations:", lint_dsl(sample_dsl))
+```
+
+## 四、生产踩坑与线上排障清单
+
+| 线上现象 | 根因定位 | 关键观测指标 | 最小修复动作 |
+| --- | --- | --- | --- |
+| 改一句 Prompt 后下游分支全乱 | 隐式变量耦合且 LLM 节点缺少强 Schema 输出 | `schema_valid_rate`、`empty_branch_rate` | 启用 Structured Outputs + 变量前缀字典 + CI 契约回归 |
+| 同一请求超时重跑导致重复建单 | 平台重试整条工作流，外部 HTTP 写入未带幂等键 | `duplicate_ticket_rate`、`http_retry_total` | 写入经 `Tool Gateway` 强制 `idempotency_key` 与回执查询 |
+| 员工搜到其他部门/已失效制度 | 先全库向量检索再靠 Prompt 嘱咐“不要泄露” | `acl_audit_violation`、抽检越权率 | `tenant`、`policy_scope`、`effective_at` 过滤前置到检索层 |
+| 导出 DSL 含明文 API Key 或内网 IP | 开发者把 Token 写进 HTTP Header 或 Code 节点 | CI Secret Scanner 拦截数 | 改为引用凭证 ID，CI 门禁阻断明文密钥合入 |
+| Code 节点打满宿主机内存或探测内网 | 沙箱未做 cgroup 资源上限与出口代理白名单 | `sandbox_oom_kills`、出口代理拒绝日志 | 独立无外网沙箱 + CPU/内存/时长硬限 + SSRF 代理 |
+| 运营直接修改生产画布引发事故 | 无环境隔离与发布审批，编辑与发布同角色 | `unreviewed_prod_change_count` | 拆分 Dev/Staging/Prod，启用 RBAC 分权与不可变 `release_id` |
+
+::: details 进阶深挖：企业差旅制度问答案例、Coze 三边界与 5 步毕业路径
+**典型场景**：员工询问“差旅标准是多少，能否报销机场停车费？”并请求提交报销单。可靠链路必须满足 7 步：
+1. SSO 网关将用户身份、部门、职级与数据域写入不可伪造的请求上下文；
+2. 工作流抽取地点、费用类别、日期，并通过枚举与日期格式校验；
+3. RAG 检索强制带入 `tenant`、`policy_scope`、`effective_at` 过滤，返回片段、版本与页码；
+4. LLM 仅基于检索证据作答；无证据时追问或拒答，禁止补全政策；
+5. 若触发报销草稿，调用只读政策校验工具生成结构化提案；
+6. `Tool Gateway` 带用户 `principal`、草稿态与幂等键调报销服务，**绝不直接提交审批通过态**；
+7. 全链路记录命中文档、引用、模型版本与回执，抽样回流 `Golden Dataset`。
+
+**Coze / 渠道型应用三条硬边界**：（1）**会话状态不等于业务事实**（“再发一次上次报价”必须回 CRM 重查最新版本与权限）；（2）**插件最小权限**（拆开 `search_customer` 与 `update_customer_tier`，禁止万能 `execute_sql`）；（3）**发布渠道不等于安全边界**（IM/Web 用户 ID 必须映射内部 `principal` 派生短期令牌）。
+
+**PoC 到生产的 5 步毕业路径**：冻结验证资产 -> 采集真实坏例（越权/空检索/超时/模糊需求）-> 平台外补统一控制面（SSO/ACL/模型网关/Tool Gateway/审计）-> 拆出核心事务 API -> 按风险分层上线（只读建议 -> 小流量草稿 -> 受审批写操作）。
+:::
+
+## 五、延伸阅读与关联实验
+
+- 姊妹页与核心工作流：[Dify 与低代码智能工作流](/engineering/dify-workflow) | [Agent 工作流工程化](/agent/workflow-engineering) | [n8n AI 工作流生产化](/agent/n8n-ai-workflow-production)
+- 安全与发布控制面：[多租户身份隔离架构](/engineering/llm-multi-tenant-identity-isolation) | [发布与血缘控制面](/engineering/llm-release-provenance-control-plane) | [L3-05 框架选型对比](/learn/l3-advanced/05-frameworks-comparison)
+- 高频面试题库：[Dify 低代码工作流生产化高频问答](/interview/dify-production-qna) | [Agent 工作流平台高频问答](/interview/agent-workflow-platform-qna)
+- 官方文档：[Dify Workflow Orchestration](https://docs.dify.ai/en/guides/application-orchestrate/creating-an-application) | [Dify Knowledge Retrieval](https://docs.dify.ai/guides/knowledge-base/retrieval) | [Coze Open Docs](https://www.coze.com/open/docs)
+
+## 六、高频面试追问
+
+**Q1：Dify 和 Coze 在企业选型时怎么权衡？**
+不讲“谁更强”，按五维约束回答：交付与渠道形态（内部自部署 vs 快速外部触达）、数据驻留与合规要求、业务维护角色分工、DSL 可移植性与 CI/CD 能力、退出迁移成本。关键是把领域写操作统一收口在 `Tool Gateway`，避免业务逻辑被单一平台私有变量锁定。
+
+**Q2：低代码平台没有代码仓库，怎么做严谨的版本管理与回滚？**
+至少管理四类独立版本：工作流 DSL、Prompt/模型参数、知识库索引、工具 Schema。Dify 类支持导出的平台把 YAML DSL 纳入 Git 做 PR 评审与静态扫描；不能完整导出的配置则通过发布清单快照与接口契约补齐。每次生产发布生成不可变 `release_id`，在途请求绑定启动时的版本快照。
+
+**Q3：如何防止业务运营人员误改线上 Dify/Coze 流程？**
+四道防线：RBAC 角色分权（运营只改 Dev 草稿与知识，发布权与凭证权分离）；Dev / Staging / Prod 环境与密钥物理隔离；发布前自动化门禁（DSL lint + `Golden Dataset` 回归 + ACL 越权测试 + 成本上限）；写操作受后端策略引擎与人工审批保护，不会因画布改动被绕过。
+
+**Q4：低代码平台的 Code 节点和 HTTP 节点在生产上有哪些安全隐患？**
+Code 节点可能耗尽宿主机 CPU/内存、执行危险系统调用或越权读环境变量；HTTP 节点容易被 Prompt Injection 诱导发起 **SSRF**，探测内网服务或云厂商元数据接口 `169.254.169.254`。必须启用无外网只读沙箱、资源硬限、出口代理白名单，并禁用直连敏感内网服务。
+
+**Q5：能否让 Dify/Coze 工作流直接连接企业生产数据库？**
+不建议。应经由只读查询微服务或 `Tool Gateway` 访问：服务端负责强制租户过滤、参数化查询/视图白名单、最大返回行数限制、PII 脱敏与审计日志；任何写库操作都必须通过领域 API、幂等键与审批流执行。
+
+**Q6：是否应该把所有跑通的 Dify/Coze 流程全部重写成 LangGraph？**
+不应该。稳定、轻量、需要运营高频调整的知识问答、表单处理与内容草稿留在低代码平台综合 ROI 更高。仅当节点数过多难以维护、存在复杂有环状态或跨天长事务、SLO 要求高或涉及强一致资金/订单写入时，才把**关键路径**迁出至代码运行时。
+
+**Q7：面试官问“低代码项目怎么体现你的工程深度与量化价值”？**
+跳出“拖了多少节点”，重点讲平台外补齐的控制面：检索前置 ACL 杜绝跨部门泄露、四维版本快照与 DSL 静态 lint 门禁、Tool Gateway 幂等与草稿态隔离。指标分两组报：业务侧（任务完成率、人工节省时长、P95 时延）与工程侧（引用正确率、Schema 合法率、权限拒绝率、重复副作用为零、单任务成本）。
