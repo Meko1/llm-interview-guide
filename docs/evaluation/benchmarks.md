@@ -1,6 +1,20 @@
 ---
-title: "评测基准深入"
-description: ">-"
+title: "评测基准深入：2025-2026 基准饱和演进、防污染与业务评测闭环"
+description: "系统拆解知识、推理、代码、长上下文、Agent 与安全九大维度基准，辨析 2025-2026 饱和静态榜单与动态抗污染基准（SWE-bench-Live / τ-bench / LiveCodeBench / HLE），建立私有发布门禁。"
+stageId: l4-mastery
+trackRole: deep-dive
+order: 422
+difficulty: 进阶
+updated: "2026-12"
+prerequisites:
+  - text: L4-02 生产级评测、Judge 校准与门禁
+    link: /learn/l4-mastery/02-production-evals-judge
+  - text: 模型评估与幻觉治理
+    link: /evaluation/evaluation
+outcomes:
+  - 区分已趋于饱和的静态基准与 2025-2026 仍具高区分度的动态/交互式基准
+  - 掌握数据污染审计、pass@k 与 pass^k 区分以及 LLM Judge 偏差校准的组合方法
+  - 能把公开基准初筛转化为面向线上发布的 Golden Set 与回归门禁体系
 ---
 
 # 评测基准深入
@@ -55,6 +69,17 @@ description: ">-"
 | 多模态 | MMMU、MMBench、MathVista | 图文理解、视觉推理、图表问答 |
 
 记忆技巧：不要按名字硬背，而是按“知识、推理、代码、指令、对话、长上下文、工具、安全、多模态”九个维度背。面试官换一种问法，你也能稳定组织答案。
+
+### 2025–2026 基准饱和度与抗污染选型分层
+
+2025–2026 年旗舰模型在早期静态题库上已普遍出现饱和或污染风险，工程选型应将公开基准按「区分度与防污染机制」分层使用，并联动站内三篇一手验证专题：
+
+| 分层 | 代表基准 | 2025–2026 核心观察 | 配套深入验证方法 |
+| --- | --- | --- | --- |
+| **已趋于饱和（仅作回归底线）** | MMLU、GSM8K、HumanEval | 头部模型差异小于评测噪声，无法区分真实工程稳定性 | 仅用于排查小模型/量化后的明显能力塌陷 |
+| **高难推理与抗污染动态集** | **LiveCodeBench**（按时间切分）、**AIME 2025**、**GPQA Diamond**、**HLE** | 通过赛题时间戳过滤或专家盲审抑制预训练泄漏，但单题方差大，须固定采样预算与工具权限 | 见 [数据污染审计与证据边界](/pretraining/contamination-audit) |
+| **真实环境与多轮 Agent 基准** | **SWE-bench Verified / SWE-bench-Live**、**τ-bench**、**OSWorld**、**BFCL v3** | 测真实仓库补丁、政策一致性与 GUI/工具交互；生产不能只看单次蒙对（`pass@k`），必须看多轮持续稳定（`pass^k`） | 见 [Agent 重复试验（pass@k vs pass^k）](/agent/repeated-trial-evaluation) |
+| **长上下文与开放裁判评测** | **RULER**、自建业务 Golden Set + 校准 Judge | 大海捞针已不足以证明有效长窗；开放题用模型当裁判必须对人工参照集校准偏差 | 见 [长上下文验证](/rag/long-context-validation) 与 [校准 LLM 裁判](/evaluation/judge-calibration) |
 
 ## 综合知识类：MMLU、MMLU-Pro、C-Eval、CMMLU
 

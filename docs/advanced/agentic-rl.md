@@ -39,6 +39,8 @@ outcomes:
 2. **工具链从实验脚本走向生产引擎**：学术界涌现 Search-R1、RAGEN、Search-and-LEARN（SAL）与 AgentGym/AgentBoard 基准；工程侧 **verl**（AsyncRL 异步多轮引擎）、**OpenRLHF**、**TRL GRPOTrainer** 以及解耦式框架（如 AReaL 思路）已支持容器池化与多轮 rollout。
 3. **瓶颈重心迁移**：与纯文本 RLVR 不同，Agentic RL 的头号瓶颈不再只是矩阵乘算力（FLOPs），而是**环境沙箱吞吐、长尾轨迹阻塞、稀疏信用分配与代码/网页 Gym 里的 Reward Hacking**。
 
+![2025-2026 现代大模型后训练与 Agentic RLVR 流水线](/diagrams/post-training-rlvr-pipeline.svg)
+
 ## 二、核心机制、架构与选型对比
 
 ### 2.1 多轮轨迹建模与观测 Token 损失掩码

@@ -1,6 +1,6 @@
 ---
 title: "LLM Course 中文版路线图（Maxime Labonne）"
-description: ">-"
+description: "本页按 Maxime Labonne 开源项目 mlabonne/llm-course 整理中文学习路线，保留原资源入口，并区分译文、本站工程补充与尚未验证的实验材料。"
 ---
 
 # LLM Course 中文版路线图（Maxime Labonne）

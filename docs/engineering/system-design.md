@@ -1,6 +1,6 @@
 ---
 title: "AI 系统设计专题"
-description: ">-"
+description: "从需求、容量和失败边界出发设计 LLM 系统。用请求/token/KV Cache 复算、权限与降级门禁，以及可检验的方案取舍替代只画框图的回答。"
 ---
 
 # AI 系统设计专题

@@ -5,6 +5,7 @@ import DefaultTheme from 'vitepress/theme'
 import HomeExtras from './components/HomeExtras.vue'
 import StageHeader from './components/StageHeader.vue'
 import ReadingProgress from './components/ReadingProgress.vue'
+import DiagramLightbox from './components/DiagramLightbox.vue'
 
 const { Layout } = DefaultTheme
 const route = useRoute()
@@ -114,6 +115,7 @@ watch(() => route.path, hydratePageEffects)
 
 <template>
   <ReadingProgress />
+  <DiagramLightbox />
   <Layout>
     <template #home-features-after>
       <HomeExtras />

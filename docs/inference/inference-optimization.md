@@ -1,6 +1,19 @@
 ---
-title: "推理优化与部署"
-description: ">-"
+title: "推理优化与部署总览：Prefill/Decode、PD 分离与 Goodput 工程"
+description: "把大模型高效、低成本地跑起来对外服务，是工程岗的核心考点。本文系统讲清推理的两阶段与性能特性、核心指标、KV Cache 与 PagedAttention、量化、批处理、投机解码、PD 分离与主流推理框架对比。"
+stageId: l4-mastery
+trackRole: deep-dive
+order: 424
+difficulty: 进阶
+updated: "2026-12"
+prerequisites:
+  - text: L4-05 推理优化、KV Cache 与容量规划
+    link: /learn/l4-mastery/05-inference-and-capacity
+  - text: GPU 与硬件基础
+    link: /inference/gpu-hardware
+outcomes:
+  - 建立 Prefill（计算密集）与 Decode（带宽密集）的硬件瓶颈直觉及 TTFT/TPOT/Goodput 权衡框架
+  - 串联 PagedAttention、连续批处理、PD 分离、分布式 KV 缓存与低比特量化形成完整推理优化地图
 ---
 
 # 推理优化与部署
@@ -25,6 +38,8 @@ description: ">-"
 **为什么小 batch Decode 常偏 memory-bound？** 有效计算难以摊薄权重/KV 访存；更大 batch 可复用权重读取。但 MoE 稀疏激活、cache 层级、kernel 和并行都会改变流量，不能说每个输出 token 必然逐字节读取全部权重和 KV。
 
 > 增大 batch 不是免费收益：可能增加 ITL、排队与 KV 峰值。先制定 [SLO/goodput](/inference/slo-goodput)，再做负载扫描。
+
+![现代 LLM 推理服务：PD 分离与分层分布式 KV 缓存架构](/diagrams/inference-pd-disaggregation.svg)
 
 ## 二、核心指标
 

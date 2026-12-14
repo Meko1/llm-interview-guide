@@ -555,13 +555,391 @@ function buildGatewayFlow() {
   )
 }
 
+// 7. MCP + A2A Dual-Protocol Architecture (2025-2026)
+function buildMcpA2aArch() {
+  let body = ''
+  // Left zone: Host & Client
+  body += box(34, 102, 260, 292, { fill: '#f0fdfa', stroke: '#5eead4', sw: 1.6, rx: 14 })
+  body += pill(50, 118, 128, 22, 'HOST / AGENT', '#0f766e', '#ffffff')
+  body += txt(50, 162, '宿主 AI 应用 / 编排器', { size: 14.5, weight: 700, fill: '#0f172a' })
+  body += txt(50, 182, 'Claude Code / IDE / 企业 Agent', { size: 11.5, fill: '#475569' })
+
+  const hostParts = [
+    { y: 204, t: 'MCP Client（无状态 / 会话）', d: '工具发现 / 能力协商 / OAuth 2.1' },
+    { y: 266, t: 'A2A Client（跨 Agent 委派）', d: '发现 Agent Card / 任务流状态机' },
+    { y: 328, t: '本地策略与 Elicitation UI', d: '人工审批 / Form 表单 / URL 授权' }
+  ]
+  hostParts.forEach((p) => {
+    body += `<rect x="48" y="${p.y}" width="232" height="50" rx="9" fill="#ffffff" stroke="#99f6e4"/>`
+    body += txt(60, p.y + 21, p.t, { size: 12, weight: 700, fill: '#0f172a' })
+    body += txt(60, p.y + 39, p.d, { size: 10.6, fill: '#475569' })
+  })
+
+  // Middle-Top: MCP Streamable HTTP + OAuth 2.1 Gateway
+  body += box(352, 102, 368, 164, { fill: '#ffffff', stroke: '#0f766e', sw: 1.8, rx: 14 })
+  body += pill(368, 116, 178, 22, 'MCP: AGENT <-> TOOLS', '#0f766e', '#ffffff')
+  body += txt(560, 131, 'JSON-RPC 2.0', { size: 11, weight: 700, fill: '#0f766e', mono: true })
+  body += txt(368, 160, 'Streamable HTTP + OAuth 2.1 安全网关', { size: 13.5, weight: 700, fill: '#0f172a' })
+  body += txt(368, 180, '401 WWW-Authenticate -> RFC 9728 / 8707 校验 aud', { size: 11.2, fill: '#334155', mono: true })
+  body += `<rect x="368" y="194" width="104" height="56" rx="8" fill="#e6f4f1" stroke="#5eead4"/>`
+  body += txt(420, 217, 'Tools', { size: 12, weight: 700, fill: '#0f766e', anchor: 'middle', mono: true })
+  body += txt(420, 236, '模型驱动执行', { size: 10.5, fill: '#334155', anchor: 'middle' })
+  body += `<rect x="484" y="194" width="104" height="56" rx="8" fill="#e0f2fe" stroke="#7dd3fc"/>`
+  body += txt(536, 217, 'Resources', { size: 12, weight: 700, fill: '#0369a1', anchor: 'middle', mono: true })
+  body += txt(536, 236, '应用驱动上下文', { size: 10.5, fill: '#334155', anchor: 'middle' })
+  body += `<rect x="600" y="194" width="104" height="56" rx="8" fill="#fef3c7" stroke="#fcd34d"/>`
+  body += txt(652, 217, 'Elicitation', { size: 12, weight: 700, fill: '#b45309', anchor: 'middle', mono: true })
+  body += txt(652, 236, 'Form / URL 澄清', { size: 10.5, fill: '#334155', anchor: 'middle' })
+
+  // Middle-Bottom: A2A Protocol
+  body += box(352, 286, 368, 108, { fill: '#ffffff', stroke: '#4338ca', sw: 1.8, rx: 14 })
+  body += pill(368, 300, 192, 22, 'A2A: AGENT <-> AGENT', '#4338ca', '#ffffff')
+  body += txt(368, 344, 'Agent Card (/.well-known/agent.json) + Task 生命周期', { size: 12.2, weight: 700, fill: '#0f172a' })
+  body += txt(368, 366, 'submitted -> working -> input-required -> completed / failed', { size: 11, fill: '#4338ca', mono: true })
+  body += txt(368, 383, '不暴露内部 Prompt 与记忆，只通过 Artifact 与事件流协作', { size: 10.8, fill: '#475569' })
+
+  // Right zone: External Servers & Peer Agents
+  body += box(778, 102, 328, 164, { fill: '#f8fafc', stroke: '#94a3b8', sw: 1.5, rx: 14 })
+  body += pill(794, 116, 152, 22, 'MCP SERVERS', '#334155', '#ffffff')
+  const servers = [
+    { y: 152, t: '本地 stdio Server', d: 'Git / 文件系统 / 本地测试沙箱' },
+    { y: 204, t: '远程无状态 Server', d: 'CRM / SQL / 工单（严禁 Token 盲透传）' }
+  ]
+  servers.forEach((s) => {
+    body += `<rect x="794" y="${s.y}" width="296" height="44" rx="8" fill="#ffffff" stroke="#cbd5e1"/>`
+    body += txt(806, s.y + 19, s.t, { size: 12, weight: 700, fill: '#0f172a' })
+    body += txt(806, s.y + 36, s.d, { size: 10.6, fill: '#475569' })
+  })
+
+  body += box(778, 286, 328, 108, { fill: '#eef2ff', stroke: '#a5b4fc', sw: 1.5, rx: 14 })
+  body += pill(794, 300, 158, 22, 'REMOTE PEER AGENTS', '#4338ca', '#ffffff')
+  body += txt(794, 344, '跨团队 / 跨框架专业 Agent（LangGraph / ADK）', { size: 12, weight: 700, fill: '#0f172a' })
+  body += txt(794, 368, '以独立租户与鉴权边界交付结构化 Artifact', { size: 11.2, fill: '#475569' })
+
+  // Arrows
+  body += arrow(294, 184, 350, 184, { color: '#0f766e', sw: 2.2 })
+  body += arrow(720, 184, 776, 184, { color: '#0f766e', sw: 2.2 })
+  body += arrow(294, 340, 350, 340, { color: '#4338ca', marker: 'arr-blue', sw: 2.2 })
+  body += arrow(720, 340, 776, 340, { color: '#4338ca', marker: 'arr-blue', sw: 2.2 })
+
+  // Bottom security guardrail strip
+  body += box(34, 414, 1072, 50, { fill: '#fffbeb', stroke: '#fcd34d', rx: 11 })
+  body += pill(50, 428, 130, 22, '安全边界铁律', '#b45309', '#ffffff')
+  body += txt(196, 444, 'MCP 负责垂直接入工具与数据，A2A 负责水平委派智能体；两者均须配合企业 Tool Gateway 完成 aud 验签、幂等键与人工审批。', { size: 12, weight: 600, fill: '#78350f' })
+
+  return wrapSvg(
+    1140,
+    484,
+    'MCP + A2A 双协议协同架构（2025-2026 生产蓝图）',
+    '垂直工具标准化（MCP Streamable HTTP / OAuth 2.1 / Elicitation）与水平多 Agent 协作（A2A Agent Card / Task）分层解耦',
+    body
+  )
+}
+
+// 8. Inference PD Disaggregation + Distributed KV Cache (vLLM V1 / SGLang / Mooncake / LMCache)
+function buildInferencePdDisagg() {
+  let body = ''
+  // Incoming router
+  body += box(34, 104, 218, 250, { fill: '#f0fdfa', stroke: '#5eead4', sw: 1.6, rx: 14 })
+  body += pill(50, 120, 140, 22, 'GLOBAL ROUTER', '#0f766e', '#ffffff')
+  body += txt(50, 164, '缓存感知路由层', { size: 14.5, weight: 700, fill: '#0f172a' })
+  body += txt(50, 186, 'Radix Tree / 前缀哈希', { size: 11.5, fill: '#0f766e', mono: true })
+  const rItems = [
+    '1. 命中热前缀 -> 直达节点',
+    '2. 核算 TTFT / TPOT SLO',
+    '3. 长输入剥离至 Prefill 池',
+    '4. 过载准入与优先级排队'
+  ]
+  rItems.forEach((it, i) => {
+    body += txt(50, 218 + i * 28, it, { size: 11.6, fill: '#334155', weight: 500 })
+  })
+
+  // Prefill Pool
+  body += box(298, 104, 266, 174, { fill: '#fffbeb', stroke: '#fcd34d', sw: 1.8, rx: 14 })
+  body += pill(314, 118, 146, 22, 'PREFILL GPU POOL', '#b45309', '#ffffff')
+  body += txt(314, 160, '计算密集（Compute-Bound）', { size: 13.5, weight: 700, fill: '#0f172a' })
+  body += txt(314, 184, 'Chunked Prefill 并行编码 Prompt', { size: 11.6, fill: '#334155' })
+  body += txt(314, 206, '高 Tensor Core 利用率（MFU）', { size: 11.6, fill: '#334155' })
+  body += txt(314, 228, '隔离长上下文，不阻塞在线 Decode', { size: 11.6, fill: '#334155' })
+  body += txt(314, 258, '决定指标：TTFT (Time-to-First-Token)', { size: 11, weight: 700, fill: '#b45309', mono: true })
+
+  // RDMA KV Transfer Plane
+  body += box(610, 104, 208, 174, { fill: '#eef2ff', stroke: '#a5b4fc', sw: 1.8, rx: 14 })
+  body += pill(626, 118, 152, 22, 'ZERO-COPY KV', '#4338ca', '#ffffff')
+  body += txt(626, 160, '高速 KV 搬运平面', { size: 13.5, weight: 700, fill: '#0f172a' })
+  body += txt(626, 184, 'Mooncake Transfer Engine', { size: 11.2, weight: 700, fill: '#4338ca', mono: true })
+  body += txt(626, 204, 'LMCache / NIXL Connector', { size: 11.2, weight: 700, fill: '#4338ca', mono: true })
+  body += txt(626, 228, 'NVLink / InfiniBand RDMA', { size: 11.2, fill: '#334155' })
+  body += txt(626, 250, '按层流水线发送，掩盖传输延迟', { size: 11, fill: '#475569' })
+
+  // Decode Pool
+  body += box(864, 104, 242, 174, { fill: '#e0f2fe', stroke: '#7dd3fc', sw: 1.8, rx: 14 })
+  body += pill(880, 118, 146, 22, 'DECODE GPU POOL', '#0369a1', '#ffffff')
+  body += txt(880, 160, '带宽密集（BW-Bound）', { size: 13.5, weight: 700, fill: '#0f172a' })
+  body += txt(880, 184, 'Continuous Batching 逐 Token 生成', { size: 11.5, fill: '#334155' })
+  body += txt(880, 206, '高并发大 Batch 摊薄权重读取', { size: 11.5, fill: '#334155' })
+  body += txt(880, 228, 'FP8/FP4 量化 + 投机解码（MTP）', { size: 11.5, fill: '#334155' })
+  body += txt(880, 258, '决定指标：TPOT / ITL / Goodput', { size: 11, weight: 700, fill: '#0369a1', mono: true })
+
+  // Arrows top flow
+  body += arrow(252, 190, 296, 190, { color: '#b45309', marker: 'arr-amber', sw: 2.2 })
+  body += arrow(564, 190, 608, 190, { color: '#4338ca', marker: 'arr-blue', sw: 2.2 })
+  body += arrow(818, 190, 862, 190, { color: '#0369a1', marker: 'arr-blue', sw: 2.2 })
+
+  // Bottom: Hierarchical Distributed KV Store (Mooncake Store / LMCache)
+  body += box(298, 306, 808, 142, { fill: '#f8fafc', stroke: '#94a3b8', sw: 1.5, rx: 14 })
+  body += pill(316, 320, 220, 22, 'HIERARCHICAL KV STORAGE', '#334155', '#ffffff')
+  body += txt(552, 336, '跨节点分级 KV 缓存池（vLLM V1 + SGLang RadixAttention + Mooncake / LMCache）', { size: 11.8, weight: 700, fill: '#0f172a' })
+
+  const tiers = [
+    { x: 316, w: 184, t: 'L1: GPU HBM', s: 'TB/s 级带宽 | 热前缀', bg: '#e6f4f1', bd: '#5eead4' },
+    { x: 514, w: 184, t: 'L2: Host DRAM', s: '跨请求前缀卸载与复用', bg: '#e0f2fe', bd: '#7dd3fc' },
+    { x: 712, w: 184, t: 'L3: Local NVMe', s: '超长文档 / 多轮历史冷存', bg: '#eef2ff', bd: '#a5b4fc' },
+    { x: 910, w: 180, t: 'L4: Remote RDMA', s: '集群级共享 Mooncake Store', bg: '#fef3c7', bd: '#fcd34d' }
+  ]
+  tiers.forEach((tr) => {
+    body += `<rect x="${tr.x}" y="356" width="${tr.w}" height="74" rx="10" fill="${tr.bg}" stroke="${tr.bd}" stroke-width="1.3"/>`
+    body += txt(tr.x + tr.w / 2, 384, tr.t, { size: 12.2, weight: 700, fill: '#0f172a', anchor: 'middle', mono: true })
+    body += txt(tr.x + tr.w / 2, 408, tr.s, { size: 10.8, fill: '#334155', anchor: 'middle' })
+  })
+
+  // Vertical dashed link from KV transfer to storage
+  body += arrow(714, 278, 714, 304, { color: '#475569', marker: 'arr-slate', sw: 1.8, dash: '4 3' })
+
+  // Bottom-left EPD note
+  body += box(34, 372, 218, 76, { fill: '#f1f5f9', stroke: '#cbd5e1', rx: 12 })
+  body += txt(50, 396, '多模态扩展：EPD 分离', { size: 12, weight: 700, fill: '#0f172a' })
+  body += txt(50, 416, '独立 Encode 池跑 ViT 编码', { size: 11, fill: '#475569' })
+  body += txt(50, 434, '进一步消除图文混排抖动', { size: 11, fill: '#475569' })
+
+  return wrapSvg(
+    1140,
+    472,
+    '现代 LLM 推理服务：PD 分离与分层分布式 KV 缓存架构',
+    '基于 vLLM V1 / SGLang RadixAttention + Mooncake / LMCache 的高 Goodput 生产部署范式',
+    body
+  )
+}
+
+// 9. Modern Post-Training & Agentic RLVR Pipeline
+function buildPostTrainingRlvr() {
+  let body = ''
+  const stages = [
+    {
+      x: 34, w: 196, badge: 'STAGE 1', title: 'Base 预训练基座',
+      accent: '#475569', soft: '#f1f5f9', bd: '#cbd5e1',
+      pts: ['万亿级高质量语料', 'Mid-training 长窗扩充', '具备世界知识与代码底座']
+    },
+    {
+      x: 254, w: 196, badge: 'STAGE 2', title: 'SFT 冷启动',
+      accent: '#0369a1', soft: '#e0f2fe', bd: '#7dd3fc',
+      pts: ['少量高信噪比推理轨迹', '规范工具调用与输出格式', '建立基本指令遵循能力']
+    },
+    {
+      x: 474, w: 196, badge: 'STAGE 3', title: '离线偏好 (DPO)',
+      accent: '#0f766e', soft: '#e6f4f1', bd: '#5eead4',
+      pts: ['Chosen / Rejected 偏好对', '无需独立 Reward Model', '快速收敛风格与安全底线']
+    },
+    {
+      x: 694, w: 196, badge: 'STAGE 4', title: '在线 RLVR (GRPO)',
+      accent: '#4338ca', soft: '#eef2ff', bd: '#a5b4fc',
+      pts: ['组内相对优势（去 Critic）', 'DAPO 解耦裁剪 + 动态采样', '单测 / 数学确定性验证器']
+    },
+    {
+      x: 914, w: 192, badge: 'STAGE 5', title: 'Agentic RL',
+      accent: '#b45309', soft: '#fef3c7', bd: '#fcd34d',
+      pts: ['多轮真实环境交互轨迹', '环境返回掩码屏蔽损失', '沙箱单测 + 过程 Rubric']
+    }
+  ]
+
+  stages.forEach((s, i) => {
+    body += box(s.x, 102, s.w, 224, { fill: '#ffffff', stroke: s.bd, sw: 1.7, rx: 14 })
+    body += `<rect x="${s.x}" y="102" width="${s.w}" height="62" rx="14" fill="${s.soft}"/>`
+    body += `<rect x="${s.x}" y="148" width="${s.w}" height="16" fill="${s.soft}"/>`
+    body += pill(s.x + 12, 114, 72, 20, s.badge, s.accent, '#ffffff')
+    body += txt(s.x + 14, 154, s.title, { size: 13.8, weight: 700, fill: '#0f172a' })
+    s.pts.forEach((pt, j) => {
+      const py = 194 + j * 40
+      body += `<circle cx="${s.x + 18}" cy="${py - 4}" r="3" fill="${s.accent}"/>`
+      body += txt(s.x + 28, py, pt, { size: 11.6, fill: '#334155', weight: 500 })
+    })
+    if (i < stages.length - 1) {
+      body += arrow(s.x + s.w + 2, 214, stages[i + 1].x - 3, 214, { color: s.accent, sw: 2 })
+    }
+  })
+
+  // Bottom verifier feedback loop
+  body += box(34, 352, 1072, 92, { fill: '#f8fafc', stroke: '#94a3b8', sw: 1.4, rx: 14 })
+  body += pill(50, 368, 198, 22, 'VERIFIER & ANTI-HACKING', '#4338ca', '#ffffff')
+  body += txt(262, 384, '2025-2026 后训练稳定关键：用可验证环境信号替代脆弱打分，同时防范策略熵坍缩与长度失控', { size: 12.2, weight: 700, fill: '#0f172a' })
+  const rules = [
+    { x: 50, w: 332, t: 'Clip-Higher + Dynamic Sampling (DAPO)', d: '过滤全对/全错零梯度组，维持探索熵' },
+    { x: 400, w: 332, t: 'Dr. GRPO 去长度偏差归一化', d: '消除错误答案越写越长的隐性奖励偏置' },
+    { x: 750, w: 340, t: '隔离验证沙箱（Code / Math / Tool）', d: '只对模型生成 token 回传梯度，阻断 reward hacking' }
+  ]
+  rules.forEach((r) => {
+    body += `<rect x="${r.x}" y="398" width="${r.w}" height="36" rx="8" fill="#ffffff" stroke="#cbd5e1"/>`
+    body += txt(r.x + 12, 414, r.t, { size: 11, weight: 700, fill: '#0f172a', mono: true })
+    body += txt(r.x + 12, 429, r.d, { size: 10.4, fill: '#475569' })
+  })
+
+  return wrapSvg(
+    1140,
+    468,
+    '2025-2026 现代大模型后训练与 Agentic RLVR 流水线',
+    '从静态模仿（SFT / DPO）走向可验证奖励强化学习（GRPO / DAPO / Dr. GRPO）与多轮环境交互训练',
+    body
+  )
+}
+
+// 10. Attention Architecture & KV Cache Comparison (MHA / GQA / MLA / NSA)
+function buildAttentionMlaCompare() {
+  let body = ''
+  const cols = [
+    {
+      x: 34, w: 254, tag: 'MHA', name: '多头注意力（基准）',
+      kvRatio: 'KV 占比：100%（1.0x）', accent: '#64748b', soft: '#f1f5f9', bd: '#cbd5e1',
+      desc1: '每个 Q 头独立配 1 组 K/V 头',
+      desc2: '结构直观但长上下文显存爆炸',
+      desc3: '代表：GPT-3 / LLaMA-2 7B',
+      bars: [1.0, 1.0, 1.0, 1.0]
+    },
+    {
+      x: 306, w: 254, tag: 'GQA', name: '分组查询注意力（主流）',
+      kvRatio: 'KV 占比：12.5%–25%', accent: '#0369a1', soft: '#e0f2fe', bd: '#7dd3fc',
+      desc1: '每 4–8 个 Q 头共享 1 组 K/V',
+      desc2: '显著降 KV 访存，质量近乎 MHA',
+      desc3: '代表：Llama 3/4 / Qwen3',
+      bars: [0.25, 0.25]
+    },
+    {
+      x: 578, w: 254, tag: 'MLA', name: '多头潜注意力（低秩压缩）',
+      kvRatio: 'KV 占比：约 5%–10%', accent: '#0f766e', soft: '#e6f4f1', bd: '#5eead4',
+      desc1: '仅缓存压缩潜向量 c_KV + 解耦 RoPE',
+      desc2: '推理时矩阵吸收，免显式解压 K/V',
+      desc3: '代表：DeepSeek-V2 / V3 / R1',
+      bars: [0.12]
+    },
+    {
+      x: 850, w: 256, tag: 'NSA / 混合', name: '原生稀疏与线性混合',
+      kvRatio: '计算量：亚二次 O(L)', accent: '#4338ca', soft: '#eef2ff', bd: '#a5b4fc',
+      desc1: '压缩块 + 精选块 + 滑窗三路融合',
+      desc2: '百万级长上下文端到端硬件加速',
+      desc3: '代表：DeepSeek NSA / 混合线性架构',
+      bars: [0.18, 0.08]
+    }
+  ]
+
+  cols.forEach((c) => {
+    body += box(c.x, 102, c.w, 336, { fill: '#ffffff', stroke: c.bd, sw: 1.7, rx: 14 })
+    body += `<rect x="${c.x}" y="102" width="${c.w}" height="68" rx="14" fill="${c.soft}"/>`
+    body += `<rect x="${c.x}" y="152" width="${c.w}" height="18" fill="${c.soft}"/>`
+    body += pill(c.x + 14, 114, 86, 22, c.tag, c.accent, '#ffffff')
+    body += txt(c.x + 14, 158, c.name, { size: 13.8, weight: 700, fill: '#0f172a' })
+
+    // Visual KV cache footprint bars
+    body += `<rect x="${c.x + 14}" y="184" width="${c.w - 28}" height="82" rx="10" fill="#f8fafc" stroke="#e2e8f0"/>`
+    body += txt(c.x + 24, 204, c.kvRatio, { size: 11.4, weight: 700, fill: c.accent, mono: true })
+    const maxW = c.w - 48
+    c.bars.forEach((ratio, idx) => {
+      const bw = Math.max(24, Math.round(maxW * ratio))
+      body += `<rect x="${c.x + 24}" y="${216 + idx * 11}" width="${bw}" height="7" rx="3.5" fill="${c.accent}" opacity="${0.92 - idx * 0.14}"/>`
+    })
+
+    // Description lines
+    body += txt(c.x + 16, 296, c.desc1, { size: 12, weight: 600, fill: '#0f172a' })
+    body += txt(c.x + 16, 326, c.desc2, { size: 11.5, fill: '#334155' })
+    body += `<rect x="${c.x + 14}" y="352" width="${c.w - 28}" height="68" rx="9" fill="${c.soft}" stroke="${c.bd}"/>`
+    body += txt(c.x + 24, 378, '典型采用', { size: 10.6, weight: 700, fill: c.accent, mono: true })
+    body += txt(c.x + 24, 402, c.desc3, { size: 11.5, weight: 600, fill: '#0f172a' })
+  })
+
+  return wrapSvg(
+    1140,
+    464,
+    '注意力架构演进：MHA -> GQA -> MLA -> 原生稀疏（NSA）',
+    '核心工程目标：在不牺牲长程推理精度的前提下，大幅压缩 Decode 阶段 KV Cache 显存占用与 HBM 带宽压力',
+    body
+  )
+}
+
+// 11. Context Engineering 4-Layer Architecture
+function buildContextEngineering() {
+  let body = ''
+  // Top strip: Stable Prefix Cache Boundary
+  body += box(34, 100, 1072, 92, { fill: '#f0fdfa', stroke: '#5eead4', sw: 1.7, rx: 14 })
+  body += pill(50, 114, 214, 22, 'IMMUTABLE PREFIX ZONE', '#0f766e', '#ffffff')
+  body += txt(278, 130, '稳定不可变前缀（最大化 Prompt / Prefix Cache 命中率，降低 50%–90% 输入成本与 TTFT）', { size: 12.2, weight: 700, fill: '#0f172a' })
+  const prefixBlocks = [
+    { x: 50, w: 320, t: '1. System Prompt 静态契约', d: '固定角色、安全红线、输出 Schema（严禁塞时间戳）' },
+    { x: 386, w: 320, t: '2. 静态工具声明（Sorted Tools）', d: '稳定字典序工具定义，避免每轮抖动导致缓存失效' },
+    { x: 722, w: 368, t: '3. 冻结领域知识 / Few-Shot 样例', d: '跨请求共享的高频规章、代码库总览与标准示例' }
+  ]
+  prefixBlocks.forEach((b) => {
+    body += `<rect x="${b.x}" y="144" width="${b.w}" height="38" rx="8" fill="#ffffff" stroke="#99f6e4"/>`
+    body += txt(b.x + 10, 160, b.t, { size: 11.2, weight: 700, fill: '#0f766e' })
+    body += txt(b.x + 10, 175, b.d, { size: 10.2, fill: '#475569' })
+  })
+
+  // Middle 4 pillars: Write / Select / Compress / Isolate
+  const pillars = [
+    {
+      x: 34, w: 254, code: 'WRITE 写入外存', accent: '#0f766e', soft: '#e6f4f1', bd: '#5eead4',
+      items: ['超长工具输出落盘对象存储', '窗口内仅保留指针与摘要', '跨会话长期记忆写入外部库']
+    },
+    {
+      x: 306, w: 254, code: 'SELECT 按需召回', accent: '#0369a1', soft: '#e0f2fe', bd: '#7dd3fc',
+      items: ['Hybrid RAG + Rerank 精准注入', '动态筛选本步最小工具子集', '按租户 ACL 前置权限过滤']
+    },
+    {
+      x: 578, w: 254, code: 'COMPRESS 滚动压缩', accent: '#4338ca', soft: '#eef2ff', bd: '#a5b4fc',
+      items: ['结构化工作记忆替代原始对话', '保留关键决定、错误与文件路径', '触及预算水位自动触发 Compaction']
+    },
+    {
+      x: 850, w: 256, code: 'ISOLATE 上下文隔离', accent: '#b45309', soft: '#fef3c7', bd: '#fcd34d',
+      items: ['子 Agent 独立窗口探索，只回结论', '工具返回包裹不可信数据隔离栅栏', '多租户会话与缓存键严格隔离']
+    }
+  ]
+
+  pillars.forEach((p) => {
+    body += box(p.x, 222, p.w, 164, { fill: '#ffffff', stroke: p.bd, sw: 1.6, rx: 14 })
+    body += pill(p.x + 14, 236, 146, 22, p.code, p.accent, '#ffffff')
+    p.items.forEach((it, j) => {
+      const iy = 286 + j * 34
+      body += `<circle cx="${p.x + 20}" cy="${iy - 4}" r="3" fill="${p.accent}"/>`
+      body += txt(p.x + 30, iy, it, { size: 11.6, fill: '#1e293b', weight: 500 })
+    })
+  })
+
+  // Arrows from Prefix to 4 pillars
+  body += arrow(570, 192, 570, 220, { color: '#0f766e', sw: 2 })
+
+  // Bottom bar: Dynamic Runtime Budget
+  body += box(34, 408, 1072, 54, { fill: '#f8fafc', stroke: '#cbd5e1', rx: 12 })
+  body += pill(50, 424, 152, 22, 'TOKEN BUDGET GUARD', '#334155', '#ffffff')
+  body += txt(216, 440, '经验红线：动态输入持续控制在模型有效上下文 40%–60% 以内，避免 Context Rot（注意力稀释与迷失中间）拖垮指令遵循率。', { size: 11.8, weight: 600, fill: '#0f172a' })
+
+  return wrapSvg(
+    1140,
+    484,
+    'Context Engineering 四大核心动作与前缀缓存边界',
+    '从单轮提示词技巧升级为全生命周期上下文操作系统：Write / Select / Compress / Isolate',
+    body
+  )
+}
+
 const outputs = [
   ['mastery-roadmap-l1-l4.svg', buildMasteryRoadmap()],
   ['llm-app-stack.svg', buildAppStack()],
   ['hybrid-rag-pipeline.svg', buildHybridRag()],
   ['agent-harness-loop.svg', buildAgentHarness()],
   ['eval-release-gate.svg', buildEvalGate()],
-  ['gateway-reliability-flow.svg', buildGatewayFlow()]
+  ['gateway-reliability-flow.svg', buildGatewayFlow()],
+  ['mcp-a2a-architecture.svg', buildMcpA2aArch()],
+  ['inference-pd-disaggregation.svg', buildInferencePdDisagg()],
+  ['post-training-rlvr-pipeline.svg', buildPostTrainingRlvr()],
+  ['attention-mla-gqa-compare.svg', buildAttentionMlaCompare()],
+  ['context-engineering-layers.svg', buildContextEngineering()]
 ]
 
 for (const [name, svg] of outputs) {

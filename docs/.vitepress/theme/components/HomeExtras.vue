@@ -131,7 +131,6 @@ const mountedDocs = computed(() => {
 
     <!-- 动态声明式阶段学习图 -->
     <section class="he-block lg-reveal">
-      <div class="he-section-kicker">MODULAR CURRICULUM</div>
       <h2 class="he-section-title">{{ curriculum.title }}</h2>
       <p class="he-section-sub">{{ curriculum.subtitle }}</p>
 
@@ -253,7 +252,6 @@ const mountedDocs = computed(() => {
 
     <!-- 按背景选起点 -->
     <section class="he-block lg-reveal">
-      <div class="he-section-kicker">ADAPTIVE ENTRY POINTS</div>
       <h2 class="he-section-title">按你的工程背景选择最优起点</h2>
       <p class="he-section-sub">不同背景共享同一套动态知识图谱，差异仅在于入口位置与投入权重</p>
 
@@ -292,6 +290,77 @@ const mountedDocs = computed(() => {
           </div>
         </div>
       </Transition>
+    </section>
+
+    <!-- 非对称 Bento 工程工具与必读枢纽 -->
+    <section class="he-block lg-reveal">
+      <h2 class="he-section-title">核心工程工具与必读枢纽</h2>
+      <p class="he-section-sub">覆盖系统学习图、可运行实验、2026 求职赛道、统一术语表与一手论文入口</p>
+
+      <div class="he-hub-grid">
+        <div class="he-hub-card is-anchor lg-spotlight" @mousemove="onCardPointerMove">
+          <div>
+            <div class="he-hub-idx">01 / SYSTEMATIC GRAPH</div>
+            <h3 class="he-hub-title">动态阶段学习总纲与全站知识地图</h3>
+            <p class="he-hub-desc">按依赖顺序查看全部核心主线、阶段关卡自测、6 条职业学习路径与自动汇聚的深挖专题和生产手册，支持按阶段与角色一键筛选。</p>
+          </div>
+          <div class="he-hub-links">
+            <a :href="withBase('/learn/')">阶段主线总纲 -></a>
+            <a :href="withBase('/catalog')">全站知识地图 -></a>
+            <a :href="withBase('/paths/')">6 条职业路径 -></a>
+          </div>
+        </div>
+
+        <div class="he-hub-card is-labs lg-spotlight" @mousemove="onCardPointerMove">
+          <div>
+            <div class="he-hub-idx">02 / HANDS-ON LABS</div>
+            <h3 class="he-hub-title">5 套零依赖 Python 动手实验</h3>
+            <p class="he-hub-desc">从流式 API 计量、结构化评测门禁、手写 Hybrid RAG、Agent + MCP Server 到高可用容灾网关与 Judge 校准，全部附 50 项自动化单测。</p>
+          </div>
+          <div class="he-hub-links">
+            <a :href="withBase('/labs/')">进入实验总览 -></a>
+            <a :href="withBase('/labs/lab04-agent-mcp-loop')">Lab 04 Agent &amp; MCP -></a>
+          </div>
+        </div>
+
+        <div class="he-hub-card is-third lg-spotlight" @mousemove="onCardPointerMove">
+          <div>
+            <div class="he-hub-idx">03 / INTERVIEW SPRINT</div>
+            <h3 class="he-hub-title">2026 岗位能力地图与面试冲刺</h3>
+            <p class="he-hub-desc">面向应用开发、Agent 工程、RAG &amp; Memory、Java AI 与 AI Infra 五条求职赛道的高频追问、手撕代码与线上排障手册。</p>
+          </div>
+          <div class="he-hub-links">
+            <a :href="withBase('/interview/job-market-2026')">岗位地图 -></a>
+            <a :href="withBase('/interview/high-frequency')">高频速记 -></a>
+            <a :href="withBase('/interview/coding-problems')">手撕题解 -></a>
+          </div>
+        </div>
+
+        <div class="he-hub-card is-third lg-spotlight" @mousemove="onCardPointerMove">
+          <div>
+            <div class="he-hub-idx">04 / ARCHITECTURE &amp; GLOSSARY</div>
+            <h3 class="he-hub-title">统一术语表与架构决策记录</h3>
+            <p class="he-hub-desc">厘清 Workflow vs Agent、Context vs Memory、Prefix Cache vs KV Cache 等高频混淆词，透明记录全站 6 份 ADR。</p>
+          </div>
+          <div class="he-hub-links">
+            <a :href="withBase('/meta/glossary')">领域术语表 -></a>
+            <a :href="withBase('/adr/')">ADR 决策录 -></a>
+            <a :href="withBase('/reading-guide')">阅读分级 -></a>
+          </div>
+        </div>
+
+        <div class="he-hub-card is-third lg-spotlight" @mousemove="onCardPointerMove">
+          <div>
+            <div class="he-hub-idx">05 / PRIMARY SOURCES</div>
+            <h3 class="he-hub-title">一手论文阅读地图与精选资源</h3>
+            <p class="he-hub-desc">从原始论文、官方实现与源码验证技术结论，联动 B 站高信噪比课程与 Anthropic / OpenAI / vLLM 一手工程指南。</p>
+          </div>
+          <div class="he-hub-links">
+            <a :href="withBase('/advanced/primary-source-reading')">一手阅读图 -></a>
+            <a :href="withBase('/interview/resources')">精选资源库 -></a>
+          </div>
+        </div>
+      </div>
     </section>
   </div>
 </template>

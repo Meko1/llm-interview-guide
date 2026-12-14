@@ -1,6 +1,20 @@
 ---
-title: "AI 编程工具实战"
-description: "别把 AI 编程想成\"需求丢进去，代码自动写好\"。更常见的场景是：AI 写到一半方向歪了你得接回来；一次改太多文件你得拆小；测试没过你得顺着错误往回追。"
+title: "AI 编程工具实战：从 Vibe Coding 到 AGENTS.md、Worktree 与验证闭环"
+description: "对比 CLI Agent（Claude Code / Codex CLI）与 AI IDE 的工程分工，拆解 AGENTS.md 跨工具契约、Git Worktree 并行隔离、确定性 Hooks 与 SWE-bench 评估边界。"
+stageId: l3-advanced
+trackRole: deep-dive
+order: 326
+difficulty: 进阶
+updated: "2026-12"
+prerequisites:
+  - text: L3-06 多 Agent 与 Coding Agent Harness
+    link: /learn/l3-advanced/06-multi-agent-coding-harness
+  - text: Claude Code 代码架构
+    link: /claude-code/architecture
+outcomes:
+  - 根据任务粒度在 CLI Agent（Claude Code / Codex CLI）与 AI IDE 间建立清晰分工
+  - 掌握 2025-2026 团队级 AI 编程标准栈：AGENTS.md 分层契约、Git Worktree 并行与确定性验证 Hooks
+  - 理解 SWE-bench Verified 与 SWE-bench-Live 的抗污染度量边界，建立可审计的 PR 交付证据链
 ---
 
 # AI 编程工具实战
@@ -151,6 +165,17 @@ AI 编程最稳定的模式不是一次生成，而是循环：
 可用一句话概括：
 
 > 我不是让 AI 替我写代码，而是用 AI 扩大“读代码、生成候选方案、补测试、整理文档”的吞吐，最终质量仍由测试、review 和架构判断兜底。
+
+## 2025–2026 团队级 AI 编程工程标准栈
+
+当团队从个人尝鲜走向规模化协同，决定交付上限的已不是「谁的 Prompt 写得更长」，而是以下四层工程基础设施：
+
+| 工程层 | 2025–2026 标准做法 | 解决的典型故障 |
+| --- | --- | --- |
+| **跨工具仓库契约** | 仓库根目录维护 **`AGENTS.md`**（通用开放规范）+ 工具专用 **`CLAUDE.md` / `.claude/rules/`**，按目录按需加载构建/测试/禁区规则 | 消除团队成员混用 Claude Code、Codex CLI、Cursor 时的规则割裂，避免千行大文件稀释注意力 |
+| **并发工作区隔离** | 为并行子 Agent 分配独立 **`git worktree`** 与临时分支，明确写入路径所有权（详见 [多 Agent 共享工作区并发控制](/interview/multi-agent-workspace-concurrency-playbook)） | 防止多任务同时改同一工作树导致文件相互覆盖、脏索引或测试串扰 |
+| **确定性验证 Hooks** | 在 Pre-Tool 拦截高危命令（如 `rm -rf`、强推 `main`、越权外发），在 Post-Tool / Pre-Commit 自动触发 lint、typecheck 与定向单测 | 把「口头嘱咐模型别犯错」升级为代码级强制门禁，显著降低人工 Review 返工 |
+| **异步云端交付与评估** | 云端沙箱 Agent 接管 Issue -> 跑通容器内测试 -> 提交带验证日志的 PR；选型评估结合 **SWE-bench Verified** 与按时间滚动防污染的 **SWE-bench-Live** | 避免用静态旧榜过拟合分数指导工具采购，确保真实私有仓的变更一次通过率 |
 
 ## 多模型协同策略
 

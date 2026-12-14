@@ -32,6 +32,8 @@ outcomes:
 
 2025 年以来（以 DeepSeek-R1、OpenAI o1/o3、Qwen3-Thinking、ByteDance DAPO 等工作为标志），后训练重心完成了从“离线偏好模仿（DPO）”向“**大规模在线可验证强化学习（RLVR + GRPO 家族）**”的范式迁移。与此同时，非可验证的开放任务也开始采用 **Rubric-based RL（细粒度评分标准 + GenRM）** 替代单一黑盒标量 RM。
 
+![2025-2026 现代大模型后训练与 Agentic RLVR 流水线](/diagrams/post-training-rlvr-pipeline.svg)
+
 ```text
 后训练对齐演进脉络
 RLHF (PPO, 4 模型)

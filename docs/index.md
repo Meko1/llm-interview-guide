@@ -4,23 +4,17 @@ layout: home
 hero:
   name: "LLMGuide"
   text: "大模型应用开发全栈指南"
-  tagline: 从入门、基础、进阶到精通的四阶段工程体系。融合 25 篇主线精讲、5 套零依赖可运行 Python 实验、RAG / Agent / MCP / Harness 生产实践与高频面试冲刺库。
+  tagline: 从入门、基础、进阶到精通的可扩展工程体系。融合 25 篇主线精讲、5 套零依赖 Python 实验与 230+ 篇 2026 生产专题手册。
   image:
     src: /logo.svg
     alt: LLMGuide
   actions:
     - theme: brand
-      text: 开始 L1-L4 主线学习
+      text: 开始系统学习
       link: /learn/
     - theme: alt
       text: 运行 5 套动手实验
       link: /labs/
-    - theme: alt
-      text: 面试冲刺与岗位地图
-      link: /interview/job-market-2026
-    - theme: alt
-      text: GitHub 仓库
-      link: https://github.com/Meko1/llm-interview-guide
 
 features:
   - icon: "L1"
@@ -37,31 +31,21 @@ features:
     link: /learn/l3-advanced/01-advanced-rag
   - icon: "L4"
     title: 精通篇：企业生产与架构决策
-    details: 深入 Harness 持续进化双循环、Judge 偏差校准、OWASP 2026 安全治理、微调决策、vLLM 容量规划与高可用 FinOps 网关。
+    details: 深入 Harness 持续进化双循环、Judge 偏差校准、OWASP 2026 安全治理、微调决策、vLLM V1 / PD 分离容量规划与 FinOps 网关。
     link: /learn/l4-mastery/01-harness-and-evolution
   - icon: "LAB"
     title: 5 套零依赖可运行实验
-    details: 纯 Python 标准库实现，支持离线 --mock 模式一键跑通全部单测，也支持接入任意 OpenAI 兼容真实模型（DeepSeek / Qwen / Ollama）。
+    details: 纯 Python 标准库实现，支持离线 --mock 模式一键跑通 50 项单测，也可直接接入任意 OpenAI 兼容模型（DeepSeek / Qwen / Ollama）。
     link: /labs/
   - icon: "REF"
-    title: 专题百科与 89 篇面试手册
-    details: 全量保留并分组重构 235+ 篇深度专题、手撕代码题解、线上排障手册与 9 大行业 Copilot 系统设计，学完即能实战求职。
-    link: /interview/high-frequency
+    title: 全栈专题与生产设计手册
+    details: 完整保留 295 篇站内路由与 155+ 篇按阶段挂载的深度专题、手撕代码题解、一手论文阅读图与 9 大行业 Copilot 生产手册。
+    link: /catalog
 ---
-
-## 核心工程工具与必读入口
-
-- **[四阶段学习总纲与学习图（DAG）](/learn/)**：查看 L1 到 L4 完整依赖关系、能力里程碑与 4 周 / 12 周 / 24 周学习计划。
-- **[5 套零依赖 Python 动手实验](/labs/)**：从流式 API 计量、结构化评测、从零手写 Hybrid RAG、Agent + MCP Server 到高可用网关与 Judge 校准。
-- **[领域统一术语表（GLOSSARY）](/meta/glossary)**：厘清 Workflow vs Agent、Context vs Memory、KV Cache vs Prefix Cache vs Semantic Cache 等高频混淆词。
-- **[架构决策记录（ADR）](/adr/)** 与 **[全站重构设计树](/meta/design-tree)**：透明记录本项目课程分层、实验设计、导航重组与门禁策略的全部权衡。
-- **[2026 岗位能力地图](/interview/job-market-2026)**：面向 LLM 应用、Agent 工程、RAG & Memory、Java AI、AI Infra 五条求职路线。
-- **[高频面试题速记](/interview/high-frequency)** 与 **[手撕代码题解集](/interview/coding-problems)**：面试前快速过一遍核心考点与 10 道可运行手撕实现。
-- **[精选学习资源汇总](/interview/resources)**：整合高星开源课程、论文、Anthropic / OpenAI 一手工程指南与源码级实验清单。
 
 ## 在线工程计算器
 
-直接拖拽参数，直观感受上下文窗口占用、前缀缓存省钱比例、Agent 多步复合成功率衰减（`p^n`）以及 KV Cache 显存账本：
+直接拖拽参数，直观量化上下文窗口占用、前缀缓存省钱比例、Agent 多步复合成功率衰减（`p^n`）以及 KV Cache 显存账本：
 
 <LlmCalculators default-tab="compound" />
 
