@@ -1,6 +1,20 @@
 ---
-title: "推理框架对比（vLLM / SGLang / TensorRT-LLM）"
-description: "推理框架对比（vLLM / SGLang / TensorRT-LLM）：原理、设计取舍与面试准备。"
+title: "推理框架对比（vLLM V1 / SGLang / TensorRT-LLM / Mooncake / LMCache）"
+description: "深入对比 vLLM V1、SGLang RadixAttention、TensorRT-LLM 与分布式 KV 传输层（Mooncake / LMCache）的 PD 分离、结构化解码与生产选型决策矩阵。"
+stageId: l4-mastery
+trackRole: deep-dive
+order: 421
+difficulty: 进阶
+updated: "2026-12"
+prerequisites:
+  - text: L4-05 推理优化、KV Cache 与容量规划
+    link: /learn/l4-mastery/05-inference-and-capacity
+  - text: KV Cache 深度专题
+    link: /inference/kv-cache
+outcomes:
+  - 掌握 vLLM V1 架构重写、SGLang RadixAttention 与 TensorRT-LLM 的底层调度及 KV 复用差异
+  - 理解 PD 分离、多模态 EPD 分离以及 Mooncake RDMA / LMCache 四级分布式 KV 缓存的协同机制
+  - 能够通过量化公式评估 PD 分离中 KV 传输耗时与 TTFT 收益的盈亏平衡点
 ---
 
 # 推理框架对比（vLLM / SGLang / TensorRT-LLM）
@@ -42,6 +56,8 @@ Request 2: Block2 → Block4（按需分配）
 上图是构造分配，不是 benchmark。若块为 16 token，1200 token 占 75 块无尾浪费，600 token 占 38 块共 608 个位置、空 8 个；不是任意分配都超过 95% 利用率。分页负责分配，前缀缓存负责复用，二者不互为同义词。
 
 ### PD 分离（Prefill-Decode Disaggregation）
+
+![现代 LLM 推理服务：PD 分离与分层分布式 KV 缓存架构](/diagrams/inference-pd-disaggregation.svg)
 
 将 Prefill（预填充）和 Decode（解码）分到不同 GPU 组：
 
@@ -108,6 +124,47 @@ SGLang（Structured Generation Language）强调结构化生成和高性能推�
 | 投机解码 | 模型/算法/并行组合待核 | 模型/算法/并行组合待核 |
 | 运维 | 灰度、恢复、接口与观测需 POC | 灰度、恢复、接口与观测需 POC |
 | 决策依据 | 同负载质量、SLO、成本 | 同负载质量、SLO、成本 |
+
+## 2025–2026 推理引擎代际演进：vLLM V1、Mooncake 与 LMCache
+
+面对超长上下文（128K–1M）、高并发 Agent 多轮轨迹与多模态输入，单机单池推理已触及显存容量与 TTFT/TPOT 相互干扰的天花板。2025–2026 生产推理栈呈现出四项关键升级：
+
+| 演进层 | 代表组件 | 解决的核心瓶颈 | 生产落地要点 |
+| --- | --- | --- | --- |
+| **引擎内核重构** | **vLLM V1** | 旧版 Python 调度开销过高、多模态与分离式推理耦合重 | 解耦零开销调度循环，原生提供 KV Connector 抽象（直接对接 `MooncakeConnector` / NIXL / LMCache） |
+| **前缀树与约束解码** | **SGLang（RadixAttention + `xgrammar`）** | 多轮 Agent / Few-Shot 公共前缀重复计算、JSON 正则解码拖慢吞吐 | GPU 内基数树自动匹配共享前缀；压缩有限状态机显著降低结构化输出的每步掩码开销 |
+| **零拷贝 RDMA KV 传输** | **Mooncake（Transfer Engine / Store）** | PD 分离后跨节点搬运数 GB KV Cache 造成高尾延迟 | 通过 InfiniBand / RoCE RDMA 零拷贝按层流水线搬运 KV，并扩展支持多模态 **EPD（Encode-Prefill-Decode）三池分离** |
+| **分层 KV 缓存池** | **LMCache** | 单机 HBM 装不下海量多轮历史与长文档前缀，被迫重算 Prefill | 构建 `GPU HBM -> Host DRAM -> Local NVMe -> Remote RDMA` 四级 KV 卸载与跨实例复用层 |
+
+### 可运行估算：PD 分离的 RDMA KV 传输耗时核算
+
+在决定是否上马 PD 分离前，先算清「跨节点搬运单条请求 KV 的网络耗时」是否明显小于「同卡混部引发的 Decode 抢占抖动」：
+
+```python
+def estimate_pd_kv_transfer_ms(
+    prompt_tokens: int,
+    layers: int,
+    kv_heads: int,
+    head_dim: int,
+    bytes_per_elem: float,
+    rdma_gbps: float,
+    effective_util: float = 0.72,
+) -> dict[str, float]:
+    """核算单请求 KV 体积（MiB）及在给定 RDMA 带宽下的最小传输耗时（ms）。"""
+    kv_bytes = 2 * layers * kv_heads * head_dim * bytes_per_elem * prompt_tokens
+    eff_bytes_per_sec = (rdma_gbps * 1e9 / 8.0) * effective_util
+    transfer_ms = (kv_bytes / eff_bytes_per_sec) * 1000.0
+    return {
+        "kv_mib": round(kv_bytes / (1024 ** 2), 2),
+        "transfer_ms": round(transfer_ms, 2),
+    }
+
+
+# 示例：80 层 GQA-8、FP8 KV（1B）、32K Prompt，通过 400Gbps RDMA 搬运
+print(estimate_pd_kv_transfer_ms(32768, 80, 8, 128, 1.0, rdma_gbps=400))
+```
+
+> **选型判断**：当长 Prompt（如 16K–128K）并发占比高且集群具备高速 RDMA（200G/400G IB 或 RoCE）时，PD 分离配合 Mooncake / LMCache 能同时稳住 TTFT 与 TPOT；若仅有普通万兆以太网且请求偏短（`<2K`），Chunked Prefill 单池混部往往 Goodput 更高、运维更简单。
 
 ## TensorRT-LLM
 

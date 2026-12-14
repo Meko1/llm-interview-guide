@@ -1,6 +1,19 @@
 ---
-title: "KV Cache 深度专题"
+title: "KV Cache 深度专题：显存账本、MLA 压缩与 PagedAttention 调度边界"
 description: "从缓存原理走到可复算的显存账本，区分 GB/GiB、GQA/MLA 与调度边界。"
+stageId: l4-mastery
+trackRole: deep-dive
+order: 423
+difficulty: 进阶
+updated: "2026-12"
+prerequisites:
+  - text: Attention 与变体（MHA / GQA / MLA）
+    link: /basics/attention
+  - text: L4-05 推理优化、KV Cache 与容量规划
+    link: /learn/l4-mastery/05-inference-and-capacity
+outcomes:
+  - 能够不查资料复算任意模型在 GQA / MLA 架构下的精确 KV Cache 显存账本（区分 GiB 与 GB）
+  - 区分 PagedAttention 分页分配、Prefix/Radix 树复用与量化/驱逐四条优化路线的真实收益边界
 ---
 
 # KV Cache 深度专题
@@ -133,6 +146,8 @@ $$2 \times 64 \times 131{,}072 \times 80 \times 8 \times 128 \times 2 \text{B} \
 上式为 2.5 TiB ≈ 2.749 TB 的裸缓存预算。是否能承载还取决于 GPU 配置、权重与并行方式；因此需要容量控制与缓存优化，不把理论外推等同于具体集群压测。
 
 ## 三、架构层优化：从模型结构上砍 KV
+
+![注意力架构演进：MHA -> GQA -> MLA -> 原生稀疏（NSA）](/diagrams/attention-mla-gqa-compare.svg)
 
 在 Attention 结构上直接减少每层的 KV 数量，是"训练时就付出的一次性成本，推理端一劳永逸"。演进路径：
 

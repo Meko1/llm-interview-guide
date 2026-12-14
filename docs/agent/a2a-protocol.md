@@ -34,6 +34,8 @@ A2A 的核心约束是**不透明边界（Opaque Agent Execution）**：Client A
 - **传输底座**：默认基于 HTTP(S) + JSON-RPC 2.0，流式增量采用 SSE（Server-Sent Events），跨分钟/小时长任务通过 Webhook Push Notification 异步回推；高吞吐内网场景亦支持 gRPC 与 HTTP+JSON/REST 绑定。
 - **落地现实**：2026 年主流共识是「跨组织/跨运行时再用 A2A」。单体仓库内的子 Agent 协作优先使用框架内状态图与函数调用，避免把进程内调用强行改造成分布式 RPC。
 
+![MCP + A2A 双协议协同架构（2025-2026 生产蓝图）](/diagrams/mcp-a2a-architecture.svg)
+
 ## 二、核心机制、架构与选型对比
 
 ### 2.1 角色与核心对象模型

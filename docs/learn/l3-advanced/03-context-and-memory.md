@@ -46,6 +46,8 @@ outcomes:
 | 最近 $k$ 轮对话与工具摘要 | 20%-30% | 每步更新 | 超长工具输出外置为 artifact 指针 |
 | 预留输出与推理 Token | 10%-20% | 固定预留 | 防止长思维链截断 JSON 闭合括号 |
 
+![Context Engineering 四大核心动作与前缀缓存边界](/diagrams/context-engineering-layers.svg)
+
 ## 2. Context Rot：为什么 1M 窗口依然会退化
 
 **Context Rot（上下文腐化）** 指随着噪声、过时或相互矛盾的 Token 在长上下文中不断累积，模型的检索精度、指令遵循度与多步推理准确率出现渐进式下降。它不是「超出窗口报错」，而是更隐蔽的静默质量滑坡，主要源于 5 个机制：

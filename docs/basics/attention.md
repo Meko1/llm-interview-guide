@@ -31,6 +31,8 @@ outcomes:
 2. **数值稳定性增强**：超大规模训练与长序列外推中，Qwen3 等现代架构普遍引入 **QK-Norm**（对 Q、K 在点积前做 RMSNorm），从根源抑制注意力 logits 爆炸。
 3. **动态稀疏与混合窗口**：在 128K 到 1M 窗口下，Sliding Window Attention（SWA）、Attention Sink 与可训练稀疏注意力（如 DeepSeek NSA/DSA、MoBA）开始与全注意力层混合排布。
 
+![注意力架构演进：MHA -> GQA -> MLA -> 原生稀疏（NSA）](/diagrams/attention-mla-gqa-compare.svg)
+
 ## 二、Self-Attention 数学原理与维度走查
 
 ### 2.1 QKV 投影与缩放点积

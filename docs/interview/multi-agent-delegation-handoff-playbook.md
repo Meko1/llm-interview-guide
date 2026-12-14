@@ -1,6 +1,6 @@
 ---
 title: "多 Agent 委派与 Handoff 控制平面：Claude Code / Codex / OpenClaw / Hermes"
-description: ">-"
+description: "多 Agent 不是“多开几个聊天窗口”。它是一个有身份、能力、预算、资源租约、副作用和最终责任的分布式任务系统。面试中最容易失分的回答是：把任务分给几个 Agent，最后汇总。需要讲清控制权、交接激活、孤儿任务止写、冲突仲裁与可验证交付，而非依赖子Agent自述。"
 ---
 
 # 多 Agent 委派与 Handoff 控制平面：Claude Code / Codex / OpenClaw / Hermes

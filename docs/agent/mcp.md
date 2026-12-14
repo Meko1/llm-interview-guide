@@ -1,6 +1,20 @@
 ---
-title: "MCP 协议深入"
-description: "MCP 统一的是接入协议，不会自动提供身份委托或资源授权。涉及短期凭证、确认令牌与执行边界时，见 企业 Tool Gateway 安全执行系统设计面试题。"
+title: "MCP 协议深入：Streamable HTTP、OAuth 2.1 与 Elicitation 生产规范"
+description: "MCP 统一的是接入协议，不会自动提供身份委托或资源授权。深入解析 Host/Client/Server、三大原语、2025-2026 无状态 Streamable HTTP、OAuth 2.1（RFC 9728/8707）与 Elicitation 交互机制。"
+stageId: l3-advanced
+trackRole: deep-dive
+order: 325
+difficulty: 进阶
+updated: "2026-12"
+prerequisites:
+  - text: L3-04 工具调用、MCP 与 A2A 协议
+    link: /learn/l3-advanced/04-tools-mcp-a2a
+  - text: Function Calling 与 MCP 基础
+    link: /agent/function-calling-mcp
+outcomes:
+  - 掌握 MCP 三大核心原语（Tools / Resources / Prompts）及反向能力（Sampling / Roots / Elicitation）的控制权边界
+  - 理解 2025-2026 规范演进：从双通道 HTTP+SSE 到无状态 Streamable HTTP、OAuth 2.1 受众校验（RFC 9728/8707）与禁止盲 Token 透传
+  - 能设计兼顾 Form/URL 两种模式的 Elicitation 人工澄清与企业级 Tool Gateway 鉴权闭环
 ---
 
 # MCP 协议深入
@@ -20,6 +34,8 @@ MCP 由 Anthropic 于 2024 年 11 月提出并开源，是一个**开放标准�
 > 类比：USB-C 出现前，每种设备一种充电口（M×N）；统一成 USB-C 后，一个口连万物（M+N）。MCP 之于 AI 工具生态正是如此。
 
 ## 二、架构：Host / Client / Server
+
+![MCP + A2A 双协议协同架构（2025-2026 生产蓝图）](/diagrams/mcp-a2a-architecture.svg)
 
 ```
 ┌─────────────────────────────────────────┐
@@ -114,6 +130,42 @@ MCP 把「协议（JSON-RPC 消息）」和「传输（怎么传字节）」解�
 - **Streamable HTTP**：基于 HTTP 的远程传输，适合云端/远程 Server，支持流式响应。
 
 > 传输演进：早期规范用 **HTTP + SSE（Server-Sent Events）** 双通道，较繁琐；2025 年新规范统一为 **Streamable HTTP**（单端点、按需升级为流式），更简洁、更适合 Serverless 部署。面试提到这个演进是加分点。
+
+### 6.1 2025–2026 生产协议关键演进（面试高分加厚点）
+
+在 2025–2026 规范演进中，远程 MCP Server 从「开发机本地脚本」正式走向「云原生企业级服务」，核心突破集中在三项机制：
+
+| 机制维度 | 早期实现痛点（2024 末） | 2025–2026 生产规范要点 | 工程收益与安全底线 |
+| --- | --- | --- | --- |
+| **无状态 Streamable HTTP** | HTTP+SSE 双通道强依赖粘性会话（Sticky Session），难以水平扩缩容 | 2025 引入单端点 Streamable HTTP；2026 进一步演化出**无状态请求模式**（移除强制会话握手耦合，通过 `_meta` 携带协议版本与能力声明） | 可直接部署在标准 L7 负载均衡与 Serverless 平台（Lambda / Cloud Run），单节点故障零会话丢失 |
+| **OAuth 2.1 授权框架** | 缺乏统一远程鉴权标准，常见静态 API Key 硬编码或直接透传用户 JWT | 远程 MCP Server 作为 **OAuth 2.1 Resource Server**：未鉴权返回 `401` + `WWW-Authenticate` 指向 **RFC 9728 Protected Resource Metadata**；客户端必须用 **RFC 8707 Resource Indicators** 绑定目标受众 `aud` | **严禁 Token Passthrough（盲透传）**：MCP Server 必须校验 `aud` 归属本服务，禁止把上游 Token 原样转交给下游第三方系统，防止混淆代理人攻击 |
+| **Elicitation 交互澄清** | 工具执行缺少参数或需要人工审批时只能直接报错中断 | Server 可向 Host 发起动态输入请求，分为 **Form Mode**（扁平 JSON Schema 表单）与 **URL Mode**（带外安全链接授权）；无状态模式下通过 `input_required` 实现多轮往返（MRTR） | **Form Mode 严禁收集密码、API Key 或支付凭据**，敏感授权必须走 URL Mode 带外完成 |
+
+```python
+from typing import Any
+
+SENSITIVE_FIELD_KEYWORDS = {"password", "secret", "api_key", "token", "credit_card", "cvv"}
+
+
+def validate_mcp_security_envelope(
+    server_resource_uri: str,
+    jwt_claims: dict[str, Any],
+    elicitation_mode: str,
+    schema_properties: dict[str, Any] | None = None,
+) -> tuple[bool, str]:
+    """校验远程 MCP Server 的 OAuth 2.1 受众绑定与 Elicitation 敏感字段合规边界。"""
+    aud = jwt_claims.get("aud")
+    aud_list = [aud] if isinstance(aud, str) else list(aud or [])
+    if server_resource_uri not in aud_list:
+        return False, "REJECT: RFC 8707 aud mismatch (禁止盲 Token 透传)"
+
+    if elicitation_mode == "form" and schema_properties:
+        for field_name in schema_properties:
+            low = field_name.lower()
+            if any(k in low for k in SENSITIVE_FIELD_KEYWORDS):
+                return False, f"REJECT: Form Elicitation 禁止采集敏感字段 '{field_name}'，须改用 URL Mode"
+    return True, "ALLOW"
+```
 
 ## 七、一次完整调用流程
 

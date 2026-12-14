@@ -35,6 +35,8 @@ outcomes:
 - **工具返回是第一大膨胀源**：运行 20 轮以上的 Coding 或 Research Agent 中，System Prompt 通常只占 `3% - 8%`，真正把窗口撑爆的是未经裁剪的网页抓取、日志输出、数据库结果集与测试栈跟踪（占比常达 `65% - 85%`）。
 - **区分三种缓存概念**：**`KV Cache`** 是单次请求内保存历史 Token 的 Key/Value 显存状态；**`Prefix Cache`** 是跨请求/跨轮次复用字节级完全一致前缀的 KV 状态（命中单价通常仅为未命中的 `10% - 25%`）；**`Semantic Cache`** 则是应用层按语义相似度复用最终回答。上下文工程直接决定 `Prefix Cache` 命中率。
 
+![Context Engineering 四大核心动作与前缀缓存边界](/diagrams/context-engineering-layers.svg)
+
 ## 二、核心机制、架构与选型对比
 
 ### 2.1 上下文构成与预算基线
