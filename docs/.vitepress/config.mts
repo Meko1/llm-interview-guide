@@ -14,15 +14,33 @@ export default defineConfig({
     '大模型应用开发全栈指南（入门 -> 基础 -> 进阶 -> 精通）：25 篇四阶段主线精讲、5 套零依赖 Python 动手实验、RAG / Agent / MCP / Harness / 评测安全与高频面试手册。',
   lastUpdated: true,
   cleanUrls: true,
+  appearance: 'dark',
   ignoreDeadLinks: false,
   srcExclude: ['superpowers/**'],
+
+  transformHtml(code, id) {
+    if (id.endsWith('index.html')) {
+      const contract = [
+        '<!--',
+        'THESIS: Replace stock VitePress template cards with a CERN-inspired concentric Collider Event Display mapping L1-L4 curriculum rings, isolatable learning/interview particle tracks, and real doc-density calorimeter wedges.',
+        'OWN-WORLD: Deep vacuum obsidian (#050b12) and instrument panel (#0b1420), 1px steel borders (#223244), detector blue (#3a5a7a/#5490c7), signal yellow (#ffd23a) primary, cyan (#35d0ff) muon tracks, red (#ff4d4d) calorimeter bars, sharp 4px geometry, zero drop shadows, zero gradient text.',
+        'STORY: Engineers immediately see LLMGuide as a verifiable 295-doc + 5-lab system, isolate any learning stage or interview track by clicking rings/rays, and enter the exact chapter or playbook in one click.',
+        'FIRST VIEWPORT: Asymmetric 42/58 split on #050b12 — left dual-tone display title, 2 rectilinear CTAs, and live Active Event Inspector; right interactive concentric ColliderStage with clickable stage rings, cyan muon tracks, red calorimeter bars, and horizontal telemetry leaders.',
+        'FORM: Challenger 6 (scientific-notation-particle-detector-event-display), user-selected competitive challenger from seed 5a8679d3.',
+        'FINISH: unreviewed and undocumented is unfinished; this build ends with the finish review, the verdict, DESIGN.md, and every shipping raster carrying its provenance',
+        '-->'
+      ].join('\n')
+      return code.replace(/<body([^>]*)>/, `<body$1>\n${contract}`)
+    }
+    return code
+  },
 
   sitemap: {
     hostname: 'https://meko1.github.io/llm-interview-guide/'
   },
 
   head: [
-    ['meta', { name: 'theme-color', content: '#0f766e' }],
+    ['meta', { name: 'theme-color', content: '#050b12' }],
     [
       'meta',
       {

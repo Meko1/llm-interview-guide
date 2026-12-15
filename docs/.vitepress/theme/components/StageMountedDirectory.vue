@@ -55,10 +55,9 @@ function roleBadge(r: string) {
 .lg-dir-wrap {
   margin: 1.5rem 0;
   padding: 18px 20px;
-  border-radius: 14px;
-  border: 1px solid var(--lg-border-hairline);
-  background: var(--lg-surface-card);
-  box-shadow: var(--lg-shadow-card);
+  border-radius: var(--cd-radius);
+  border: 1px solid var(--cd-steel);
+  background: var(--cd-panel);
 }
 .lg-dir-bar {
   display: flex;
@@ -67,74 +66,85 @@ function roleBadge(r: string) {
   align-items: center;
   gap: 10px;
   padding-bottom: 14px;
-  border-bottom: 1px solid var(--lg-border-hairline);
+  border-bottom: 1px solid var(--cd-steel);
 }
 .lg-dir-filters {
   display: flex;
+  flex-wrap: wrap;
   gap: 6px;
 }
 .lg-dir-filters button {
-  padding: 4px 10px;
-  border-radius: 7px;
-  border: 1px solid var(--lg-border-hairline);
-  background: var(--vp-c-bg-soft);
-  color: var(--vp-c-text-2);
-  font-size: 0.78rem;
+  padding: 5px 12px;
+  border-radius: var(--cd-radius);
+  border: 1px solid var(--cd-steel);
+  background: var(--cd-vacuum);
+  color: var(--cd-text-2);
+  font-family: var(--vp-font-family-base);
+  font-size: 0.79rem;
   font-weight: 600;
   cursor: pointer;
+  transition: border-color 0.15s ease, color 0.15s ease, background-color 0.15s ease;
+}
+.lg-dir-filters button:hover {
+  border-color: var(--cd-steel-strong);
+  color: var(--cd-text-1);
 }
 .lg-dir-filters button.active {
-  background: var(--vp-c-brand-1);
-  border-color: var(--vp-c-brand-1);
-  color: #ffffff;
-}
-.dark .lg-dir-filters button.active {
-  color: #042f2e;
+  background: var(--cd-yellow-soft);
+  border-color: var(--cd-yellow);
+  color: var(--cd-yellow);
 }
 .lg-dir-stage {
-  margin-top: 16px;
+  margin-top: 20px;
 }
 .lg-dir-head {
   display: flex;
   align-items: center;
-  gap: 8px;
-  margin-bottom: 10px;
-  font-size: 0.92rem;
+  gap: 10px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--cd-steel-strong);
+  font-size: 0.94rem;
 }
 .lg-dir-count {
   margin-left: auto;
   font-family: var(--vp-font-family-mono);
   font-size: 0.76rem;
-  color: var(--vp-c-text-3);
+  font-variant-numeric: tabular-nums;
+  color: var(--cd-text-3);
 }
 .lg-dir-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(235px, 1fr));
-  gap: 8px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  column-gap: 24px;
+}
+@media (max-width: 720px) {
+  .lg-dir-grid {
+    grid-template-columns: 1fr;
+  }
 }
 .lg-dir-item {
   display: flex;
   align-items: center;
-  gap: 7px;
-  padding: 7px 10px;
-  border-radius: 8px;
-  border: 1px solid var(--lg-border-hairline);
-  background: var(--vp-c-bg-soft);
+  gap: 8px;
+  padding: 9px 4px;
+  border-bottom: 1px solid var(--cd-steel);
   text-decoration: none !important;
-  color: var(--vp-c-text-1);
-  font-size: 0.8rem;
+  color: var(--cd-text-1);
+  font-size: 0.83rem;
+  transition: color 0.15s ease, background-color 0.15s ease;
 }
 .lg-dir-item:hover {
-  border-color: var(--lg-border-hover);
-  color: var(--vp-c-brand-1);
+  background: var(--cd-panel-alt);
+  color: var(--cd-yellow);
 }
 .lg-dir-tag {
-  font-size: 0.68rem;
+  font-family: var(--vp-font-family-base);
+  font-size: 0.7rem;
   font-weight: 700;
-  padding: 1px 6px;
-  border-radius: 4px;
-  background: var(--vp-c-brand-soft);
-  color: var(--vp-c-brand-1);
+  padding: 2px 6px;
+  border-radius: 3px;
+  background: var(--cd-cyan-soft);
+  color: var(--cd-cyan);
   flex-shrink: 0;
 }
 .lg-dir-title {

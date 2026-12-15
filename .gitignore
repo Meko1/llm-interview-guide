@@ -9,3 +9,6 @@ docs/.vitepress/cache/
 .obsidian/
 __pycache__/
 *.py[cod]
+.impeccable/mocks/
+.impeccable/review/
+.impeccable/questions/
