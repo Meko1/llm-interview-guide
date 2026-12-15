@@ -1,0 +1,311 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-12-15T08:30:00Z",
+  "title": "Design System: LLMGuide",
+  "extensions": {
+    "colorMeta": {
+      "signal-yellow": {
+        "role": "primary",
+        "displayName": "Signal Yellow",
+        "canonical": "#ffd23a",
+        "tonalRamp": ["#2d2202", "#523e04", "#7a5e07", "#a8820b", "#d6aa14", "#ffd23a", "#ffe37f", "#fff4c9"]
+      },
+      "track-cyan": {
+        "role": "secondary",
+        "displayName": "Track Cyan",
+        "canonical": "#35d0ff",
+        "tonalRamp": ["#042430", "#074258", "#0a6485", "#0e89b5", "#17b0e4", "#35d0ff", "#88e4ff", "#d4f6ff"]
+      },
+      "energy-red": {
+        "role": "tertiary",
+        "displayName": "Energy Red",
+        "canonical": "#ff4d4d",
+        "tonalRamp": ["#330909", "#5c1010", "#8a1a1a", "#b82424", "#e03535", "#ff4d4d", "#ff9191", "#ffd4d4"]
+      },
+      "ring-blue": {
+        "role": "neutral",
+        "displayName": "Detector Ring Blue",
+        "canonical": "#3a5a7a",
+        "tonalRamp": ["#0c1620", "#182a3c", "#264059", "#3a5a7a", "#547aa1", "#789cc0", "#a8c2dc", "#dbe7f2"]
+      },
+      "title-steel": {
+        "role": "secondary",
+        "displayName": "Title Steel",
+        "canonical": "#5490c7",
+        "tonalRamp": ["#0e1e2e", "#1b3854", "#2a557e", "#3c72a4", "#5490c7", "#7eb0dc", "#b1d1ec", "#e1eef8"]
+      },
+      "vacuum-ground": {
+        "role": "neutral",
+        "displayName": "Vacuum Ground",
+        "canonical": "#050b12",
+        "tonalRamp": ["#050b12", "#0b1420", "#152130", "#223244", "#3a5068", "#647d97", "#a7b3c2", "#eef4fa"]
+      },
+      "panel-surface": {
+        "role": "neutral",
+        "displayName": "Instrument Panel",
+        "canonical": "#0b1420",
+        "tonalRamp": ["#050b12", "#0b1420", "#0f1b2b", "#1d2c3e", "#344860", "#5b738d", "#99aec4", "#e5edf5"]
+      },
+      "steel-hairline": {
+        "role": "neutral",
+        "displayName": "Detector Steel Hairline",
+        "canonical": "#223244",
+        "tonalRamp": ["#0a1119", "#152130", "#223244", "#344a62", "#506984", "#778fa9", "#a9bacb", "#dde6ef"]
+      },
+      "ink-primary": {
+        "role": "neutral",
+        "displayName": "Primary Ink",
+        "canonical": "#eef4fa",
+        "tonalRamp": ["#0b1623", "#243547", "#3d5269", "#5d738b", "#7c93ad", "#a7b3c2", "#d0dce8", "#eef4fa"]
+      },
+      "stage-l1-starter": {
+        "role": "neutral",
+        "displayName": "L1 Starter Steel",
+        "canonical": "#3a5a7a",
+        "tonalRamp": ["#0e1822", "#1c2f42", "#2b455f", "#3a5a7a", "#56799c", "#7c9dbe", "#adc4db", "#dde8f3"]
+      },
+      "stage-l2-foundation": {
+        "role": "secondary",
+        "displayName": "L2 Foundation Cerulean",
+        "canonical": "#026c9e",
+        "tonalRamp": ["#011b28", "#01354e", "#025075", "#026c9e", "#108cc6", "#44aee0", "#8bd0f0", "#d4eefb"]
+      },
+      "stage-l3-advanced": {
+        "role": "primary",
+        "displayName": "L3 Advanced Ochre",
+        "canonical": "#a16207",
+        "tonalRamp": ["#271601", "#4d2d03", "#774705", "#a16207", "#c98114", "#e6a438", "#f4ca7c", "#fcedcf"]
+      },
+      "stage-l4-mastery": {
+        "role": "tertiary",
+        "displayName": "L4 Mastery Crimson",
+        "canonical": "#dc2626",
+        "tonalRamp": ["#320707", "#5e0e0e", "#8f1717", "#b81e1e", "#dc2626", "#ef5a5a", "#f89b9b", "#fddada"]
+      },
+      "lab-ground": {
+        "role": "neutral",
+        "displayName": "Daylight Lab Ground",
+        "canonical": "#f4f7fa",
+        "tonalRamp": ["#0b1623", "#263a4f", "#455c74", "#6b829a", "#99aec2", "#c5d2e0", "#e3ebf2", "#f4f7fa"]
+      },
+      "lab-yellow": {
+        "role": "primary",
+        "displayName": "Lab Signal Gold",
+        "canonical": "#b45309",
+        "tonalRamp": ["#2c1302", "#542504", "#843b06", "#b45309", "#d9701b", "#ef964a", "#f7c28e", "#fde7d0"]
+      },
+      "lab-cyan": {
+        "role": "secondary",
+        "displayName": "Lab Blueprint Cyan",
+        "canonical": "#0277a8",
+        "tonalRamp": ["#011e2b", "#013a52", "#02587c", "#0277a8", "#1698cf", "#4db8e5", "#93d6f2", "#d8f1fc"]
+      }
+    },
+    "typographyMeta": {
+      "display": {
+        "displayName": "Display Hero",
+        "purpose": "Homepage hero dual-tone h1 split only."
+      },
+      "headline": {
+        "displayName": "Doc Headline",
+        "purpose": "Primary h1 across all 295 inner documentation pages."
+      },
+      "section": {
+        "displayName": "Section H2",
+        "purpose": "Homepage fold titles and inner chapter section headings."
+      },
+      "title": {
+        "displayName": "Console Title H3",
+        "purpose": "Sub-panel, role console, checklist, and index ledger headers."
+      },
+      "tech-kpi": {
+        "displayName": "Orbitron Telemetry / KPI",
+        "purpose": "Short Latin/numeric identifiers: navbar wordmark, Event IDs, stage codes, step indices, and calculator KPIs."
+      },
+      "body": {
+        "displayName": "Editorial Body",
+        "purpose": "Simplified Chinese and bilingual technical prose at 1.78 line-height."
+      },
+      "label": {
+        "displayName": "Tabular UI Label",
+        "purpose": "Buttons, stage pills, filter controls, and mixed CJK/numeric telemetry readouts without Windows NSimSun fallback."
+      },
+      "mono": {
+        "displayName": "Technical Monospace",
+        "purpose": "Code spans, numeric indices, counts, and numeric calculator inputs with explicit CJK sans fallback before generic monospace."
+      }
+    },
+    "shadows": [],
+    "motion": [
+      {
+        "name": "cd-ease",
+        "value": "cubic-bezier(0.22, 1, 0.36, 1)",
+        "purpose": "Primary deceleration curve for Collider parallax settle and diagram frame hover."
+      },
+      {
+        "name": "parallax-settle",
+        "value": "transform 0.28s cubic-bezier(0.22, 1, 0.36, 1)",
+        "purpose": "GPU-composited inertial pointer tilt on ColliderStage structural (0.35x) and signal (0.75x) layers."
+      },
+      {
+        "name": "orbit-spin",
+        "value": "cd-orbit-spin 28s linear infinite",
+        "purpose": "Continuous slow rotation on the active stage ring dashed orbit (disabled under prefers-reduced-motion)."
+      },
+      {
+        "name": "press-feedback",
+        "value": "transform 0.12s ease (scale 0.985)",
+        "purpose": "Tactile active press compression on primary/secondary buttons, stage tabs, role buttons, and filter chips."
+      },
+      {
+        "name": "state-transition",
+        "value": "0.14s-0.22s ease",
+        "purpose": "Color, border-color, background-color, and opacity feedback across interactive controls and isolated SVG rings."
+      }
+    ],
+    "breakpoints": [
+      { "name": "sm-mobile", "value": "680px" },
+      { "name": "dir-stack", "value": "720px" },
+      { "name": "mobile-telemetry", "value": "768px" },
+      { "name": "nav-compact", "value": "1080px" },
+      { "name": "console-stack", "value": "1120px" },
+      { "name": "container-max", "value": "1360px" }
+    ]
+  },
+  "components": [
+    {
+      "name": "Primary Collider Button",
+      "kind": "button",
+      "refersTo": "button-primary",
+      "description": "Rectilinear 4px Signal Yellow outline button with geometric concentric-circle SVG icon that inverts solid on hover.",
+      "html": "<a class=\"ds-btn-primary\" href=\"#learn\"><svg class=\"ds-btn-icon\" viewBox=\"0 0 18 18\" aria-hidden=\"true\"><circle cx=\"9\" cy=\"9\" r=\"7\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.4\"/><circle cx=\"9\" cy=\"9\" r=\"2.4\" fill=\"currentColor\"/></svg><span>开始系统学习主线</span></a>",
+      "css": ".ds-btn-primary { display: inline-flex; align-items: center; justify-content: center; gap: 9px; min-height: 44px; padding: 0 20px; border: 1px solid var(--cd-yellow, #ffd23a); border-radius: var(--cd-radius, 4px); background: var(--cd-yellow-soft, rgba(255, 210, 58, 0.12)); color: var(--cd-yellow, #ffd23a); font-family: var(--vp-font-family-base, sans-serif); font-size: 0.9rem; font-weight: 700; letter-spacing: 0.02em; text-decoration: none; cursor: pointer; transition: background-color 0.18s ease, color 0.18s ease, transform 0.12s ease; } .ds-btn-primary:hover { background: var(--cd-yellow, #ffd23a); color: var(--cd-yellow-fg, #050b12); } .ds-btn-primary:active { transform: scale(0.985); } .ds-btn-primary:focus-visible { outline: 2px solid var(--cd-yellow, #ffd23a); outline-offset: 2px; } .ds-btn-icon { width: 16px; height: 16px; flex-shrink: 0; }"
+    },
+    {
+      "name": "Secondary Collider Button",
+      "kind": "button",
+      "refersTo": "button-secondary",
+      "description": "Steel-framed panel trigger for secondary lab or catalog routes that highlights into Track Cyan on hover.",
+      "html": "<a class=\"ds-btn-secondary\" href=\"#labs\"><svg class=\"ds-btn-icon\" viewBox=\"0 0 18 18\" aria-hidden=\"true\"><circle cx=\"9\" cy=\"9\" r=\"6.5\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.3\" stroke-dasharray=\"3 2.5\"/><circle cx=\"9\" cy=\"9\" r=\"1.8\" fill=\"currentColor\"/></svg><span>运行 5 套 Python 实验</span></a>",
+      "css": ".ds-btn-secondary { display: inline-flex; align-items: center; justify-content: center; gap: 9px; min-height: 44px; padding: 0 20px; border: 1px solid var(--cd-steel-strong, #3a5a7a); border-radius: var(--cd-radius, 4px); background: var(--cd-panel, #0b1420); color: var(--cd-text-1, #eef4fa); font-family: var(--vp-font-family-base, sans-serif); font-size: 0.9rem; font-weight: 700; letter-spacing: 0.02em; text-decoration: none; cursor: pointer; transition: background-color 0.18s ease, color 0.18s ease, border-color 0.18s ease, transform 0.12s ease; } .ds-btn-secondary:hover { border-color: var(--cd-cyan, #35d0ff); color: var(--cd-cyan, #35d0ff); background: var(--cd-panel-alt, #0f1b2b); } .ds-btn-secondary:active { transform: scale(0.985); } .ds-btn-secondary:focus-visible { outline: 2px solid var(--cd-yellow, #ffd23a); outline-offset: 2px; } .ds-btn-icon { width: 16px; height: 16px; flex-shrink: 0; }"
+    },
+    {
+      "name": "Stage Selector Rail",
+      "kind": "nav",
+      "refersTo": "tab-stage",
+      "description": "Declarative horizontal tablist selecting L1-L4 curriculum stages with a 2px Signal Yellow active underline.",
+      "html": "<div class=\"ds-stage-rail\" role=\"tablist\"><button type=\"button\" role=\"tab\" class=\"ds-rail-tab\" aria-selected=\"false\"><span class=\"ds-rt-code\">L2 基础</span><span class=\"ds-rt-name\">稳定可验证应用</span><span class=\"ds-rt-meta\">42 篇</span></button><button type=\"button\" role=\"tab\" class=\"ds-rail-tab is-active\" aria-selected=\"true\"><span class=\"ds-rt-code\">L3 进阶</span><span class=\"ds-rt-name\">可控 Agent 系统</span><span class=\"ds-rt-meta\">58 篇</span></button></div>",
+      "css": ".ds-stage-rail { display: grid; grid-template-columns: repeat(2, minmax(180px, 1fr)); border: 1px solid var(--cd-steel, #223244); border-radius: 4px 4px 0 0; background: var(--cd-panel, #0b1420); } .ds-rail-tab { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; padding: 14px 16px; border: none; border-right: 1px solid var(--cd-steel, #223244); border-bottom: 2px solid transparent; background: transparent; color: var(--cd-text-2, #a7b3c2); cursor: pointer; text-align: left; transition: background-color 0.16s ease, color 0.16s ease, border-color 0.16s ease, transform 0.12s ease; } .ds-rail-tab:last-child { border-right: none; } .ds-rail-tab:hover, .ds-rail-tab.is-active { background: var(--cd-panel-alt, #0f1b2b); color: var(--cd-text-1, #eef4fa); } .ds-rail-tab.is-active { border-bottom-color: var(--cd-yellow, #ffd23a); } .ds-rail-tab:active { transform: scale(0.985); } .ds-rail-tab:focus-visible { outline: 2px solid var(--cd-yellow, #ffd23a); outline-offset: -2px; } .ds-rt-code { font-family: var(--lg-font-tech, 'Orbitron', sans-serif); font-size: 0.78rem; font-weight: 800; color: var(--cd-yellow, #ffd23a); } .ds-rt-name { font-weight: 700; font-size: 0.92rem; flex: 1; } .ds-rt-meta { font-family: var(--vp-font-family-mono, monospace); font-size: 0.74rem; color: var(--cd-text-3, #7c93ad); font-variant-numeric: tabular-nums; }"
+    },
+    {
+      "name": "Filter Chip Group",
+      "kind": "chip",
+      "refersTo": "chip-filter",
+      "description": "Recessed vacuum-ground filter toggles for switching between all mounted docs, deep-dives, and production playbooks.",
+      "html": "<div class=\"ds-filter-bar\" role=\"group\"><button type=\"button\" class=\"ds-filter-btn is-active\">全部 (58)</button><button type=\"button\" class=\"ds-filter-btn\">专题深挖 (29)</button><button type=\"button\" class=\"ds-filter-btn\">生产手册 (29)</button></div>",
+      "css": ".ds-filter-bar { display: flex; flex-wrap: wrap; gap: 6px; } .ds-filter-btn { padding: 5px 10px; border: 1px solid var(--cd-steel, #223244); border-radius: var(--cd-radius, 4px); background: var(--cd-vacuum, #050b12); color: var(--cd-text-2, #a7b3c2); font-family: var(--vp-font-family-base, sans-serif); font-size: 0.76rem; font-weight: 600; font-variant-numeric: tabular-nums; cursor: pointer; transition: border-color 0.15s ease, color 0.15s ease, background-color 0.15s ease, transform 0.12s ease; } .ds-filter-btn:hover { border-color: var(--cd-steel-strong, #3a5a7a); color: var(--cd-text-1, #eef4fa); } .ds-filter-btn.is-active { border-color: var(--cd-yellow, #ffd23a); background: var(--cd-yellow-soft, rgba(255, 210, 58, 0.12)); color: var(--cd-yellow, #ffd23a); } .ds-filter-btn:active { transform: scale(0.985); } .ds-filter-btn:focus-visible { outline: 2px solid var(--cd-yellow, #ffd23a); outline-offset: 2px; }"
+    },
+    {
+      "name": "Active Event Inspector",
+      "kind": "card",
+      "refersTo": "panel-instrument",
+      "description": "Hero telemetry panel pairing an Orbitron event header bar, recessed concentric mini-radar, and horizontal-hairline jump rows.",
+      "html": "<div class=\"ds-inspector\"><div class=\"ds-insp-bar\"><span class=\"ds-insp-id\">STAGE-L3 进阶</span><span class=\"ds-insp-sep\">可控 Agent 系统 / 建议 4 到 6 周</span><span class=\"ds-insp-right\">7 主线 + 58 挂载</span></div><div class=\"ds-insp-rows\"><a class=\"ds-insp-row\" href=\"#ch1\"><span class=\"ds-row-code\">01</span><span class=\"ds-row-label\">Workflow vs Agent 架构权衡</span><span class=\"ds-row-metric\">18 min</span></a><a class=\"ds-insp-row\" href=\"#ch2\"><span class=\"ds-row-code\">02</span><span class=\"ds-row-label\">Context Engineering 与记忆治理</span><span class=\"ds-row-metric\">22 min</span></a></div></div>",
+      "css": ".ds-inspector { border: 1px solid var(--cd-steel, #223244); border-radius: var(--cd-radius, 4px); background: var(--cd-panel, #0b1420); color: var(--cd-text-1, #eef4fa); font-family: var(--vp-font-family-base, sans-serif); } .ds-insp-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px; padding: 10px 14px; border-bottom: 1px solid var(--cd-steel, #223244); font-size: 0.78rem; font-variant-numeric: tabular-nums; } .ds-insp-id { font-family: var(--lg-font-tech, 'Orbitron', sans-serif); color: var(--cd-yellow, #ffd23a); font-weight: 700; letter-spacing: 0.05em; } .ds-insp-sep { color: var(--cd-text-2, #a7b3c2); } .ds-insp-right { margin-left: auto; color: var(--cd-cyan, #35d0ff); font-weight: 600; } .ds-insp-rows { padding: 4px 14px 10px; } .ds-insp-row { display: grid; grid-template-columns: 34px minmax(0, 1fr) auto; align-items: center; gap: 8px; padding: 8px 4px; border-bottom: 1px solid var(--cd-steel, #223244); text-decoration: none; font-size: 0.82rem; color: var(--cd-text-1, #eef4fa); transition: background-color 0.14s ease, color 0.14s ease; } .ds-insp-row:hover { background: var(--cd-panel-alt, #0f1b2b); color: var(--cd-yellow, #ffd23a); } .ds-insp-row:focus-visible { outline: 2px solid var(--cd-yellow, #ffd23a); outline-offset: -2px; } .ds-row-code { font-family: var(--vp-font-family-mono, monospace); font-size: 0.72rem; font-weight: 700; color: var(--cd-cyan, #35d0ff); font-variant-numeric: tabular-nums; } .ds-row-metric { font-family: var(--vp-font-family-mono, monospace); font-size: 0.72rem; color: var(--cd-text-3, #7c93ad); font-variant-numeric: tabular-nums; }"
+    },
+    {
+      "name": "Hairline Mounted Ledger Row",
+      "kind": "custom",
+      "refersTo": "panel-instrument",
+      "description": "Side-borderless horizontal-hairline row replacing nested mini-cards inside consoles and mounted directories.",
+      "html": "<div class=\"ds-mounted-list\"><a class=\"ds-mounted-row\" href=\"#mcp\"><span class=\"ds-mr-sec\">Agent 智能体</span><span class=\"ds-mr-title\">MCP 协议深入与 OAuth 2.1 企业治理</span></a><a class=\"ds-mounted-row\" href=\"#rag\"><span class=\"ds-mr-sec\">RAG 检索增强</span><span class=\"ds-mr-title\">多租户 RAG 隔离与索引演进手册</span></a></div>",
+      "css": ".ds-mounted-list { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: 18px; border-top: 1px solid var(--cd-steel, #223244); background: var(--cd-panel, #0b1420); padding: 0 12px; font-family: var(--vp-font-family-base, sans-serif); } .ds-mounted-row { display: flex; flex-direction: column; gap: 3px; padding: 9px 4px; border: none; border-bottom: 1px solid var(--cd-steel, #223244); border-radius: 0; background: transparent; text-decoration: none; transition: background-color 0.14s ease, color 0.14s ease; } .ds-mounted-row:hover { background: var(--cd-panel-alt, #0f1b2b); } .ds-mounted-row:hover .ds-mr-title { color: var(--cd-yellow, #ffd23a); } .ds-mounted-row:focus-visible { outline: 2px solid var(--cd-yellow, #ffd23a); outline-offset: -2px; } .ds-mr-sec { font-size: 0.71rem; color: var(--cd-cyan, #35d0ff); font-weight: 600; } .ds-mr-title { font-size: 0.83rem; color: var(--cd-text-1, #eef4fa); line-height: 1.4; }"
+    },
+    {
+      "name": "Calculator Numeric Input & KPI",
+      "kind": "input",
+      "refersTo": "input-control",
+      "description": "Recessed vacuum-ground monospace control paired with an Orbitron tabular KPI tile inside LlmCalculators.",
+      "html": "<div class=\"ds-calc-pair\"><label class=\"ds-calc-label\"><span>输入单价 ($ / 1M tokens)</span><input class=\"ds-calc-input\" type=\"number\" value=\"2.0\" step=\"0.1\"/></label><div class=\"ds-kpi\"><div class=\"ds-kpi-val\">43.4%</div><div class=\"ds-kpi-lbl\">单次端到端成功率 (p^n)</div></div></div>",
+      "css": ".ds-calc-pair { display: grid; grid-template-columns: repeat(2, minmax(170px, 1fr)); gap: 14px; padding: 14px; background: var(--cd-panel, #0b1420); border: 1px solid var(--cd-steel, #223244); border-radius: var(--cd-radius, 4px); font-family: var(--vp-font-family-base, sans-serif); } .ds-calc-label { display: flex; flex-direction: column; gap: 6px; font-size: 0.82rem; font-weight: 650; color: var(--cd-text-1, #eef4fa); } .ds-calc-input { padding: 7px 10px; border-radius: var(--cd-radius, 4px); border: 1px solid var(--cd-steel, #223244); background: var(--cd-vacuum, #050b12); color: var(--cd-text-1, #eef4fa); font-family: var(--vp-font-family-mono, monospace); font-size: 0.84rem; } .ds-calc-input:focus-visible { outline: 2px solid var(--cd-yellow, #ffd23a); outline-offset: 2px; border-color: var(--cd-yellow, #ffd23a); } .ds-kpi { padding: 12px 14px; border-radius: var(--cd-radius, 4px); border: 1px solid var(--cd-steel, #223244); background: var(--cd-vacuum, #050b12); } .ds-kpi-val { font-family: var(--lg-font-tech, 'Orbitron', sans-serif); font-size: 1.18rem; font-weight: 800; font-variant-numeric: tabular-nums; color: var(--cd-red, #ff4d4d); } .ds-kpi-lbl { margin-top: 3px; font-size: 0.78rem; color: var(--cd-text-2, #a7b3c2); }"
+    },
+    {
+      "name": "WCAG AA Stage Pill & Header Strip",
+      "kind": "chip",
+      "refersTo": "pill-stage",
+      "description": "StageHeader top strip pairing WCAG AA white-on-accent stage pills with recessed metadata chips and yellow lab jump link.",
+      "html": "<div class=\"ds-stage-strip\"><span class=\"ds-pill\" style=\"background:#3a5a7a\">L1 入门</span><span class=\"ds-pill\" style=\"background:#026c9e\">L2 基础</span><span class=\"ds-pill\" style=\"background:#a16207\">L3 进阶</span><span class=\"ds-pill\" style=\"background:#dc2626\">L4 精通</span><span class=\"ds-role-tag\">核心主线</span><a class=\"ds-lab-chip\" href=\"#lab04\">实验：Lab 04 -></a></div>",
+      "css": ".ds-stage-strip { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 12px 14px; border: 1px solid var(--cd-steel, #223244); border-radius: var(--cd-radius, 4px); background: var(--cd-panel, #0b1420); font-family: var(--vp-font-family-base, sans-serif); } .ds-pill { display: inline-flex; align-items: center; padding: 3px 9px; border-radius: 3px; font-size: 0.76rem; font-weight: 700; color: #ffffff; font-variant-numeric: tabular-nums; } .ds-role-tag { padding: 2px 8px; border-radius: 3px; border: 1px solid var(--cd-steel-strong, #3a5a7a); background: var(--cd-vacuum, #050b12); color: var(--cd-yellow, #ffd23a); font-size: 0.76rem; font-weight: 700; } .ds-lab-chip { margin-left: auto; padding: 3px 10px; border-radius: 3px; border: 1px solid var(--cd-yellow, #ffd23a); background: var(--cd-yellow-soft, rgba(255, 210, 58, 0.12)); color: var(--cd-yellow, #ffd23a); font-weight: 700; font-size: 0.79rem; text-decoration: none; transition: background-color 0.16s ease, color 0.16s ease; } .ds-lab-chip:hover { background: var(--cd-yellow, #ffd23a); color: var(--cd-yellow-fg, #050b12); } .ds-lab-chip:focus-visible { outline: 2px solid var(--cd-yellow, #ffd23a); outline-offset: 2px; }"
+    }
+  ],
+  "narrative": {
+    "northStar": "The Collider Event Display",
+    "overview": "LLMGuide adopts the visual language of a CERN concentric particle-detector event display (seed `5a8679d3`, `scientific-notation-particle-detector-event-display`) engineered for VitePress 1.6.4 static documentation. The system defaults to a deep vacuum obsidian canvas (`#050b12`, configured via `appearance: 'dark'` in `docs/.vitepress/config.mts`) paired with an opt-in Daylight Laboratory Blueprint light theme (`#f4f7fa`) so engineers can move seamlessly between high-density telemetry exploration on the homepage and calm long-form study across 295 technical documentation pages.\n\nStructure replaces ornament throughout the interface. Every region sits on a single rectilinear plane bounded by crisp `1px` detector-steel hairlines (`#223244` dark / `#c5d2e0` light) and a restrained single-step surface lift (`#050b12` -> `#0b1420`). All measurement geometry—concentric silicon/calorimeter shells, radial sector spokes, vernier ticks, magnetic-field shower curls, and segmented energy wedges—lives exclusively inside the live interactive `ColliderStage` SVG rather than bleeding across page backgrounds as decorative grid wallpapers.\n\nThe system explicitly rejects stock VitePress hero cards, drop-shadow elevation, gradient display typography, thick colored side bars (`>1px`), nested bordered mini-cards, decorative eyebrows/kickers above headings, emoji chrome, and tiled background grids.",
+    "keyCharacteristics": [
+      "Dark Vacuum default (`#050b12`) with Daylight Laboratory Blueprint light adaptation (`#f4f7fa`), calibrated to WCAG AA contrast across both surfaces.",
+      "Tri-signal scientific color coding: Signal Yellow (`#ffd23a`) for active state and primary actions, Track Cyan (`#35d0ff`) for high-momentum links and telemetry, and Energy Red (`#ff4d4d`) for calorimeter density and overflow warnings.",
+      "Self-hosted display and technical typography (`Orbitron` 700/800 + `Manrope` 700–850) paired with an explicit Simplified Chinese sans fallback chain that prevents Windows `NSimSun` monospace-CJK serif degradation.",
+      "Declarative, data-driven visual geometry: concentric rings, calorimeter energy stacks, stage pills, and mounted ledgers derive dynamically from `docs/learn/curriculum.json` and Frontmatter metadata without hardcoding stage count.",
+      "Strict rectilinear `4px` / `1px` steel-hairline grammar with GPU-only `transform` and `opacity` motion and full `prefers-reduced-motion` compliance."
+    ],
+    "rules": [
+      {
+        "name": "The Signal Scarcity Rule",
+        "body": "Signal Yellow (`#ffd23a` / `#b45309`) marks only the single active state, primary call to action, or keyboard focus ring on screen. Inactive controls stay strictly in Detector Steel and Neutral Ink so signal luminance retains immediate scanning priority.",
+        "section": "colors"
+      },
+      {
+        "name": "The Dual-Surface Token Rule",
+        "body": "Every UI component binds exclusively to `--cd-*` and `--vp-c-*` semantic custom properties so toggling between Dark Vacuum (`#050b12`) and Daylight Lab Blueprint (`#f4f7fa`) preserves WCAG AA legibility without per-component overrides.",
+        "section": "colors"
+      },
+      {
+        "name": "The Zero-NSimSun CJK Fallback Rule",
+        "body": "`--vp-font-family-mono` always places explicit Simplified Chinese sans-serif families (`'HarmonyOS Sans SC', 'PingFang SC', 'Noto Sans SC', 'Microsoft YaHei'`) immediately before generic `monospace` so Windows never falls back to `NSimSun` serif glyphs inside code blocks. Mixed Chinese/numeric telemetry labels (inspector bars, filter chips, stage tags, SVG callouts) bind to `--vp-font-family-base` with `font-variant-numeric: tabular-nums` instead of `--vp-font-family-mono`.",
+        "section": "typography"
+      },
+      {
+        "name": "The Tabular Instrument Rule",
+        "body": "Every counter, reading time, chapter index, KPI figure, and markdown table cell applies `font-variant-numeric: tabular-nums` so interactive stage switches and calculator slider updates never cause horizontal layout jitter.",
+        "section": "typography"
+      },
+      {
+        "name": "The No-Eyebrow Rule",
+        "body": "Headings stand directly at the top of their band or panel without uppercase kicker lines above them. Contextual metadata (such as role cycle duration `.cd-rc-meta`) renders strictly below the heading, never above it.",
+        "section": "typography"
+      },
+      {
+        "name": "The Flat-Hairline Elevation Rule",
+        "body": "Surfaces never cast drop shadows, ambient glows, or multi-stop gradients to simulate lift. Depth comes strictly from `1px` steel borders and a single tonal step between vacuum ground and instrument panel.",
+        "section": "elevation"
+      },
+      {
+        "name": "The Zero-Nested-Card Rule",
+        "body": "Lists mounted inside a bordered panel (Active Event Inspector rows, homepage mounted docs, `StageMountedDirectory` grids, role steps, checklists) use side-borderless horizontal hairlines (`border-bottom: 1px solid var(--cd-steel)`) and transparent backgrounds rather than 4-sided mini-cards inside cards.",
+        "section": "elevation"
+      },
+      {
+        "name": "The Rectilinear Instrument Rule",
+        "body": "UI containers never exceed `4px` corner radius (`12px`–`16px` puffy cards are banned), and decorative thick left accent bars (`border-left > 1px`) are banned on blockquotes, custom blocks, and collapsible accordions.",
+        "section": "shapes"
+      }
+    ],
+    "dos": [
+      "Do bind every new surface, border, and ink value to `--cd-*` or `--vp-c-*` tokens so Dark Vacuum (`#050b12`) and Daylight Lab Blueprint (`#f4f7fa`) both maintain WCAG AA contrast.",
+      "Do keep corners rectilinear at `4px` (`--cd-radius`) for containers/controls, `3px` for compact chips/inline code, `2px` for micro bars, and `0px` for horizontal-hairline ledger rows.",
+      "Do keep `Orbitron` strictly for short technical codes, wordmarks, step numbers, and KPI readouts while routing Chinese UI copy and mixed-language telemetry through `--vp-font-family-base` with `font-variant-numeric: tabular-nums`.",
+      "Do derive stage counts, ring geometry, calorimeter heights, stage pills, and mounted directories dynamically from `curriculum.data.ts` and `siteStats.data.ts`.",
+      "Do isolate interactive motion to GPU-composited `transform` and `opacity` and guard every animation/transition under `@media (prefers-reduced-motion: reduce)`.",
+      "Do hand SVG telemetry labels over to native HTML ledger rows at `<=768px` whenever viewBox scaling would push SVG font sizes below legible mobile thresholds."
+    ],
+    "donts": [
+      "Don't add `box-shadow` drop shadows, ambient neon glows, or gradient text (`background-clip: text`) to any surface or headline.",
+      "Don't add thick colored side bars (`border-left > 1px`) on blockquotes, custom blocks, `<details>` cards, or panels.",
+      "Don't nest 4-sided bordered mini-cards inside bordered panels; use side-borderless horizontal hairlines (`1px solid var(--cd-steel)`) for inner rows.",
+      "Don't place uppercase eyebrows or kickers above headings; place metadata strictly below the heading or in an inline right-hand telemetry slot.",
+      "Don't apply CSS tiled grid/dot wallpapers behind hero or content sections; keep polar/measurement lines inside `ColliderStage.vue`.",
+      "Don't drop Simplified Chinese sans fallbacks before `monospace` in `--vp-font-family-mono` (triggers Windows `NSimSun` serif fallback).",
+      "Don't hardcode dark-mode hex values inside shared light/dark widgets or use emoji glyphs as UI chrome icons."
+    ]
+  }
+}

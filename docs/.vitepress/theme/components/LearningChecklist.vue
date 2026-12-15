@@ -71,7 +71,7 @@ const pct = computed(() => (props.items.length ? Math.round((doneCount.value / p
     </div>
 
     <div class="lg-cl-bar" role="progressbar" :aria-valuenow="pct" aria-valuemin="0" aria-valuemax="100">
-      <div class="lg-cl-fill" :style="{ width: pct + '%' }" />
+      <div class="lg-cl-fill" :style="{ transform: `scaleX(${pct / 100})` }" />
     </div>
 
     <ul class="lg-cl-list">

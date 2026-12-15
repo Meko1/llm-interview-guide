@@ -48,7 +48,7 @@ watch(
 
 <template>
   <div
-    v-if="frontmatter.layout !== 'home'"
+    v-if="frontmatter.layout !== 'home' && frontmatter.layout !== 'page'"
     class="lg-reading-bar"
     aria-hidden="true"
   >

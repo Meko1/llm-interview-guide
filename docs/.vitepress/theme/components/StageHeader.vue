@@ -61,11 +61,11 @@ const stageMeta = computed(() => {
     }
   }
   const s = String(frontmatter.value?.stage || '')
-  if (s.startsWith('L1')) return { label: s, accent: '#0f766e', soft: 'rgba(15, 118, 110, 0.10)' }
-  if (s.startsWith('L2')) return { label: s, accent: '#0369a1', soft: 'rgba(3, 105, 161, 0.10)' }
-  if (s.startsWith('L3')) return { label: s, accent: '#4338ca', soft: 'rgba(67, 56, 202, 0.10)' }
-  if (s.startsWith('L4')) return { label: s, accent: '#b45309', soft: 'rgba(180, 83, 9, 0.10)' }
-  return { label: s || '动手实验', accent: '#334155', soft: 'rgba(51, 65, 85, 0.10)' }
+  if (s.startsWith('L1')) return { label: s, accent: '#3a5a7a', soft: 'rgba(58, 90, 122, 0.16)' }
+  if (s.startsWith('L2')) return { label: s, accent: '#026c9e', soft: 'rgba(53, 208, 255, 0.14)' }
+  if (s.startsWith('L3')) return { label: s, accent: '#a16207', soft: 'rgba(255, 210, 58, 0.16)' }
+  if (s.startsWith('L4')) return { label: s, accent: '#dc2626', soft: 'rgba(255, 77, 77, 0.15)' }
+  return { label: s || '动手实验', accent: '#3a5a7a', soft: 'rgba(58, 90, 122, 0.14)' }
 })
 
 const roleLabel = computed(() => {
